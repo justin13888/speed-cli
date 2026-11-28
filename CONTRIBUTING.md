@@ -3,8 +3,9 @@
 ## Development setup
 
 This project uses [mise](https://mise.jdx.dev) to manage tooling and tasks, and
-[hk](https://hk.jdx.dev) for git hooks. Rust itself is pinned in
-`rust-toolchain.toml` (stable) and managed by rustup.
+[hk](https://hk.jdx.dev) for git hooks. Rust itself is managed by rustup:
+`rust-toolchain.toml` selects the latest stable (`rustup update` keeps it
+current), and `rust-version` in `Cargo.toml` is the published floor.
 
 ```bash
 mise install      # install pinned tools (nextest, machete, typos, hk, pkl)
