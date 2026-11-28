@@ -22,7 +22,7 @@ jobs:
       # Rust itself comes from rust-toolchain.toml via the runner's rustup.
       - uses: jdx/mise-action@v2
       # `mise run check` fans fmt-check/clippy/machete out in parallel. On a cold
-      # runner each cargo proxy lazily reconciles the pinned toolchain *and the
+      # runner each cargo proxy lazily reconciles the file's toolchain *and the
       # components rust-toolchain.toml declares* (clippy, rustfmt) at the same
       # time, racing on rustup's shared download dir and corrupting each other's
       # downloads ("could not rename ... No such file or directory"). A bare
