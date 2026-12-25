@@ -66,17 +66,27 @@ async fn serve_control(
     allow: AllowList,
     cancel: &CancellationToken,
 ) -> Result<u16> {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")?
-        .local_addr()?
-        .port();
-    let config = ControlServerConfig {
-        bind_addr: ([127, 0, 0, 1], port).into(),
-        manifest: manifest.into(),
-        allow,
-    };
-    tokio::spawn(run_control_server(config, cancel.clone()));
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    Ok(port)
+    // The server binds by itself, so the port found here can be taken before it
+    // does. If so it exits, and another port is tried.
+    for _ in 0..10 {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .port();
+        let config = ControlServerConfig {
+            bind_addr: ([127, 0, 0, 1], port).into(),
+            manifest: manifest.clone().into(),
+            allow: allow.clone(),
+        };
+        let server = tokio::spawn(run_control_server(config, cancel.clone()));
+        while !server.is_finished() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let listening = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
+            if listening.is_ok() && !server.is_finished() {
+                return Ok(port);
+            }
+        }
+    }
+    Err(eyre::eyre!("no port for the control server"))
 }
 
 #[tokio::test(flavor = "multi_thread")]
