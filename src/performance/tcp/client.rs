@@ -25,11 +25,11 @@ use crate::{
         PeerIdentity, TcpTestConfig, TestReport, ThroughputResult,
     },
     utils::format::format_bytes,
-    utils::net::connect_tcp,
+    utils::net::{connect_tcp, host_port},
 };
 
 pub async fn run_tcp_client(config: TcpTestConfig) -> Result<TestReport> {
-    let server_addr = format!("{}:{}", config.server, config.port);
+    let server_addr = host_port(&config.server, config.port);
 
     tracing::info!(
         "{}",
@@ -141,7 +141,7 @@ pub async fn run_tcp_client(config: TcpTestConfig) -> Result<TestReport> {
 /// is not what most users mean by "TCP latency". This number is
 /// directly comparable to UDP and HTTP RTT in this same tool.
 async fn measure_tcp_latency(config: &TcpTestConfig) -> Result<Option<LatencyResult>> {
-    let addr = format!("{}:{}", config.server, config.port);
+    let addr = host_port(&config.server, config.port);
     let duration = config.duration;
     let warmup = config.warmup;
     let mut measurements = Vec::new();
@@ -260,7 +260,7 @@ struct Transfer {
 impl Transfer {
     fn new(config: &TcpTestConfig) -> Self {
         Self {
-            addr: format!("{}:{}", config.server, config.port),
+            addr: host_port(&config.server, config.port),
             connections: config.parallel_connections,
             read_buffer_size: config.read_buffer_size,
             duration: config.duration,

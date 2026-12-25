@@ -6,6 +6,7 @@
 
 pub mod batch;
 pub mod client;
+pub mod pacer;
 pub mod protocol;
 pub mod server;
 

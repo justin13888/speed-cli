@@ -9,6 +9,8 @@
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
+use crate::performance::engine::ArrivalSeries;
+
 /// 32-bit magic to disambiguate from random UDP traffic. ASCII "BLST".
 pub const MAGIC: u32 = 0x424C5354;
 
@@ -57,6 +59,11 @@ const KIND_PING: u8 = 5;
 const KIND_PONG: u8 = 6;
 const KIND_HELLO: u8 = 7;
 const KIND_HELLO_ACK: u8 = 8;
+const KIND_CHALLENGE: u8 = 9;
+const KIND_STARTED: u8 = 10;
+
+/// Most intervals a REPORT carries, so it always fits one small datagram.
+pub const MAX_REPORT_BUCKETS: usize = 120;
 
 const HELLO_BLOB_MAX: u16 = 4096;
 
@@ -70,9 +77,17 @@ pub enum BlasterPacket {
         target_rate_bps: u64,
         /// Payload size for DATA packets.
         payload_size: u32,
-        /// Test duration in milliseconds (informational).
+        /// Test duration in milliseconds.
         duration_ms: u64,
+        /// Proof that the client receives packets at its source address:
+        /// the value from the server's `Challenge`, or 0 to ask for one.
+        token: u64,
     },
+    /// Server → Client: resend START with this token. Without the round
+    /// trip, a forged source address could aim a download at a third party.
+    Challenge { token: u64 },
+    /// Server → Client: the session is running.
+    Started,
     /// Bulk data packet. Sequence numbers start at 1.
     Data {
         seq: u64,
@@ -93,9 +108,10 @@ pub enum BlasterPacket {
         out_of_order: u64,
         /// RFC 3550 interarrival jitter in microseconds.
         jitter_us: u64,
-        /// Packets whose sequence number had been seen before. Older
-        /// peers that don't include this field decode as `0`.
+        /// Packets whose sequence number had been seen before.
         duplicates: u64,
+        /// When the payload arrived, at most [`MAX_REPORT_BUCKETS`] long.
+        arrivals: ArrivalSeries,
     },
     /// Latency probe.
     Ping { send_ts_us: u64 },
@@ -130,6 +146,7 @@ impl BlasterPacket {
                 target_rate_bps,
                 payload_size,
                 duration_ms,
+                token,
             } => {
                 out.put_u8(KIND_START);
                 out.put_u8(mode.to_u8());
@@ -137,7 +154,13 @@ impl BlasterPacket {
                 out.put_u64(*target_rate_bps);
                 out.put_u32(*payload_size);
                 out.put_u64(*duration_ms);
+                out.put_u64(*token);
             }
+            BlasterPacket::Challenge { token } => {
+                out.put_u8(KIND_CHALLENGE);
+                out.put_u64(*token);
+            }
+            BlasterPacket::Started => out.put_u8(KIND_STARTED),
             BlasterPacket::Data { seq, send_ts_us } => {
                 out.put_u8(KIND_DATA);
                 out.put_u8(0);
@@ -158,6 +181,7 @@ impl BlasterPacket {
                 out_of_order,
                 jitter_us,
                 duplicates,
+                arrivals,
             } => {
                 out.put_u8(KIND_REPORT);
                 out.put_u8(0);
@@ -168,6 +192,13 @@ impl BlasterPacket {
                 out.put_u64(*out_of_order);
                 out.put_u64(*jitter_us);
                 out.put_u64(*duplicates);
+                out.put_u64(arrivals.width_us);
+                out.put_u64(arrivals.end_us);
+                let buckets = &arrivals.buckets[..arrivals.buckets.len().min(MAX_REPORT_BUCKETS)];
+                out.put_u16(buckets.len() as u16);
+                for bytes in buckets {
+                    out.put_u64(*bytes);
+                }
             }
             BlasterPacket::Ping { send_ts_us } => {
                 out.put_u8(KIND_PING);
@@ -234,8 +265,8 @@ impl BlasterPacket {
         let kind = buf.get_u8();
         match kind {
             KIND_START => {
-                // mode(1) + pad(2) + target_rate_bps(8) + payload_size(4) + duration_ms(8) = 23
-                if buf.remaining() < 1 + 2 + 8 + 4 + 8 {
+                // mode(1) + pad(2) + target_rate_bps(8) + payload_size(4) + duration_ms(8) + token(8)
+                if buf.remaining() < 1 + 2 + 8 + 4 + 8 + 8 {
                     return None;
                 }
                 let mode = Mode::from_u8(buf.get_u8())?;
@@ -243,16 +274,26 @@ impl BlasterPacket {
                 let target_rate_bps = buf.get_u64();
                 let payload_size = buf.get_u32();
                 let duration_ms = buf.get_u64();
+                let token = buf.get_u64();
                 Some((
                     BlasterPacket::Start {
                         mode,
                         target_rate_bps,
                         payload_size,
                         duration_ms,
+                        token,
                     },
                     0,
                 ))
             }
+            KIND_CHALLENGE => {
+                if buf.remaining() < 8 {
+                    return None;
+                }
+                let token = buf.get_u64();
+                Some((BlasterPacket::Challenge { token }, 0))
+            }
+            KIND_STARTED => Some((BlasterPacket::Started, 0)),
             KIND_DATA => {
                 // pad(3) + seq(8) + send_ts_us(8) = 19, then trailing payload
                 if buf.remaining() < 1 + 2 + 8 + 8 {
@@ -267,7 +308,7 @@ impl BlasterPacket {
             }
             KIND_FIN => Some((BlasterPacket::Fin, 0)),
             KIND_REPORT => {
-                if buf.remaining() < 1 + 2 + 8 * 5 {
+                if buf.remaining() < 1 + 2 + 8 * 8 + 2 {
                     return None;
                 }
                 let _ = buf.get_u8();
@@ -277,12 +318,17 @@ impl BlasterPacket {
                 let lost = buf.get_u64();
                 let out_of_order = buf.get_u64();
                 let jitter_us = buf.get_u64();
-                // duplicates was added later; treat absence as 0 so we
-                // can decode reports from older peers without crashing.
-                let duplicates = if buf.remaining() >= 8 {
-                    buf.get_u64()
-                } else {
-                    0
+                let duplicates = buf.get_u64();
+                let width_us = buf.get_u64();
+                let end_us = buf.get_u64();
+                let count = buf.get_u16() as usize;
+                if width_us == 0 || count > MAX_REPORT_BUCKETS || buf.remaining() < count * 8 {
+                    return None;
+                }
+                let arrivals = ArrivalSeries {
+                    width_us,
+                    end_us,
+                    buckets: (0..count).map(|_| buf.get_u64()).collect(),
                 };
                 Some((
                     BlasterPacket::Report {
@@ -292,6 +338,7 @@ impl BlasterPacket {
                         out_of_order,
                         jitter_us,
                         duplicates,
+                        arrivals,
                     },
                     0,
                 ))
@@ -556,6 +603,7 @@ mod tests {
             target_rate_bps: 1_000_000,
             payload_size: 1400,
             duration_ms: 5_000,
+            token: 77,
         };
         let bytes = p.encode_to_vec(None);
         let (decoded, _) = BlasterPacket::decode(&bytes).unwrap();
@@ -565,7 +613,9 @@ mod tests {
                 target_rate_bps,
                 payload_size,
                 duration_ms,
+                token,
             } => {
+                assert_eq!(token, 77);
                 assert_eq!(mode, Mode::Upload);
                 assert_eq!(target_rate_bps, 1_000_000);
                 assert_eq!(payload_size, 1400);
@@ -630,7 +680,12 @@ mod tests {
     }
 
     #[test]
-    fn report_packet_roundtrip_includes_duplicates() {
+    fn report_packet_roundtrip_fits_one_datagram() {
+        let arrivals = ArrivalSeries {
+            width_us: 100_000,
+            end_us: 12_000_000,
+            buckets: (0..MAX_REPORT_BUCKETS as u64).collect(),
+        };
         let p = BlasterPacket::Report {
             received: 100,
             bytes_received: 100_000,
@@ -638,13 +693,19 @@ mod tests {
             out_of_order: 2,
             jitter_us: 42,
             duplicates: 3,
+            arrivals: arrivals.clone(),
         };
         let bytes = p.encode_to_vec(None);
+        assert!(bytes.len() <= 1200, "{} bytes", bytes.len());
         let (decoded, _) = BlasterPacket::decode(&bytes).unwrap();
         match decoded {
             BlasterPacket::Report {
-                duplicates, lost, ..
+                duplicates,
+                lost,
+                arrivals: decoded,
+                ..
             } => {
+                assert_eq!(decoded, arrivals);
                 assert_eq!(duplicates, 3);
                 assert_eq!(lost, 5);
             }

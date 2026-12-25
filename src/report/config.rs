@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::constants::DEFAULT_CHUNK_SIZE;
 use crate::report::ThroughputAccounting;
 use crate::utils::format::format_bytes;
+use crate::utils::net::host_port;
 use crate::{
     CongestionAlgorithm, TestType,
     constants::{
@@ -237,11 +238,8 @@ pub struct UdpTestConfig {
     /// Goodput vs wire-rate accounting.
     #[serde(default = "default_accounting")]
     pub accounting: ThroughputAccounting,
-    /// Target send rate in bits per second. Zero means "saturate" (the
-    /// blaster will send as fast as the runtime allows). For accurate
-    /// pacing above ~100 Mbps the kernel sleep granularity becomes the
-    /// limiting factor — a known limitation tracked in ROADMAP.md
-    /// ("UDP pacing granularity").
+    /// Target payload rate in bits per second, across all streams. Zero
+    /// means "saturate": send as fast as the sockets accept.
     #[serde(default)]
     pub target_rate_bps: u64,
     /// Per-direction UDP socket buffer size override, in bytes. `None`
@@ -372,7 +370,7 @@ impl HttpTestConfig {
         } else {
             DEFAULT_HTTP_PORT
         });
-        let server_url = format!("{scheme}://{server}:{port}");
+        let server_url = format!("{scheme}://{}", host_port(&server, port));
 
         let payload_sizes = if payload_sizes.is_empty() {
             IndexSet::from_iter(DEFAULT_HTTP_PAYLOAD_SIZES.iter().copied())
@@ -654,9 +652,9 @@ mod tests {
     fn udp_defaults_fit_a_single_datagram() {
         let sizes = udp_config(vec![]).payload_sizes;
         assert!(sizes.iter().all(|&s| s <= MAX_UDP_PAYLOAD_SIZE));
-        assert!(sizes.contains(&MAX_UDP_PAYLOAD_SIZE));
-        // The old 64 KiB default exceeded the datagram limit and must be gone.
-        assert!(!sizes.contains(&65536));
+        // Not even IPv6's minimum MTU of 1280 may fragment them: 40 B IPv6 +
+        // 8 B UDP + 24 B blaster header.
+        assert!(sizes.iter().all(|&s| s + 72 <= 1280));
     }
 
     #[test]

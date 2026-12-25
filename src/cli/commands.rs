@@ -1,6 +1,6 @@
 use std::{net::IpAddr, path::PathBuf};
 
-use crate::constants::DEFAULT_CONTROL_PORT;
+use crate::constants::{DEFAULT_CONTROL_PORT, DEFAULT_UDP_RATE_MBPS};
 use crate::{ClientMode, CongestionAlgorithm, TestType};
 use clap::{Subcommand, ValueEnum};
 
@@ -82,10 +82,11 @@ pub enum Commands {
         #[arg(long, value_enum, default_value_t = AccountingArg::Goodput)]
         accounting: AccountingArg,
 
-        /// Target send rate for UDP tests in megabits per second. 0
-        /// (the default) means "saturate".
-        #[arg(long, default_value = "0")]
-        target_rate_mbps: u64,
+        /// Target payload rate for UDP tests, in megabits per second across
+        /// all streams. 0 means "saturate". Default: 100, or 0 for
+        /// `--type latency-load`, whose point is to fill the link.
+        #[arg(long)]
+        target_rate_mbps: Option<u64>,
 
         /// Congestion controller for the QUIC-based protocols (`-p quic`,
         /// `-p http3`), applied on both sides via the server's matching
@@ -209,7 +210,7 @@ pub enum Commands {
         connections: Option<usize>,
 
         /// UDP target rate in Mbps for throughput phase. 0 = saturate.
-        #[arg(long, default_value = "100")]
+        #[arg(long, default_value_t = DEFAULT_UDP_RATE_MBPS)]
         udp_target_rate_mbps: u64,
 
         /// Skip TLS phases (HTTP/2-TLS, HTTP/3) even if the server

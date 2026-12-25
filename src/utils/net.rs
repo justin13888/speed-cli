@@ -99,6 +99,15 @@ pub fn bind_std_tcp_listener(
     Ok(socket.into())
 }
 
+/// `host:port`, with the brackets an IPv6 literal needs.
+pub fn host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 /// Connect a TCP socket, applying an optional fixed buffer size before
 /// the SYN (SO_RCVBUF must be set pre-connect to influence the
 /// advertised window scaling). Tries every resolved address in order,
@@ -174,7 +183,14 @@ pub fn warn_once_on_clamp(kind: &str, requested: usize, granted_recv: usize, gra
 
 #[cfg(test)]
 mod tests {
-    use super::buffer_clamp_hint;
+    use super::{buffer_clamp_hint, host_port};
+
+    #[test]
+    fn ipv6_literals_get_brackets() {
+        assert_eq!(host_port("10.0.0.1", 9), "10.0.0.1:9");
+        assert_eq!(host_port("fd00::1", 9), "[fd00::1]:9");
+        assert_eq!(host_port("[fd00::1]", 9), "[fd00::1]:9");
+    }
 
     const MIB8: usize = 8 * 1024 * 1024;
 

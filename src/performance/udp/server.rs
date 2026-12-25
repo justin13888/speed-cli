@@ -4,15 +4,15 @@
 //! handles three session kinds: download (server sends), upload (server
 //! receives), and latency (PING/PONG echo). Sessions are bounded by
 //! `MAX_SESSIONS` with LRU eviction and reaped when idle for longer
-//! than `SESSION_IDLE_TIMEOUT`. There's no congestion control; pacing
-//! during downloads is approximate (`tokio::time::sleep` granularity)
-//! and is documented as such.
+//! than `SESSION_IDLE_TIMEOUT`. There's no congestion control. A
+//! session starts only after the client echoes a token sent to its source
+//! address, so forged packets can't aim a download at someone else.
 
-use bytes::Bytes;
 use colored::*;
 use eyre::Result;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::hash::{BuildHasher as _, RandomState};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -21,7 +21,12 @@ use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, trace};
 
-use super::protocol::{BlasterPacket, DataPacketWriter, Mode, ReceiveStats, now_us};
+use super::pacer::Pacer;
+use super::protocol::{
+    BlasterPacket, DataPacketWriter, MAX_REPORT_BUCKETS, Mode, ReceiveStats, now_us,
+};
+use crate::constants::MAX_UDP_PAYLOAD_SIZE;
+use crate::performance::engine::ArrivalSeries;
 use crate::report::PeerIdentity;
 
 /// Hard ceiling on per-source sessions. Beyond this we evict the
@@ -29,6 +34,8 @@ use crate::report::PeerIdentity;
 pub const MAX_SESSIONS: usize = 10_000;
 /// Sessions idle longer than this are reaped.
 pub const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Longest session a client may ask for.
+const MAX_SESSION_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
 /// Cadence of the idle-eviction task.
 const EVICTION_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -47,6 +54,9 @@ struct Session {
     rx: ReceiveStats,
     /// For download sessions only: the background send task.
     download_handle: Option<tokio::task::JoinHandle<()>>,
+    /// When payload arrived, relative to `started`.
+    started: Instant,
+    arrivals: ArrivalSeries,
     /// Cooperative stop signal for the background download sender. The sender
     /// polls this once per packet (a relaxed atomic load) instead of locking
     /// the whole session map every packet, which used to serialize all
@@ -66,6 +76,8 @@ impl Drop for Session {
 pub struct BlasterServer {
     socket: Arc<UdpSocket>,
     sessions: Arc<Mutex<HashMap<SocketAddr, Session>>>,
+    /// Keys the START tokens. Random per process.
+    token_key: RandomState,
 }
 
 impl BlasterServer {
@@ -79,6 +91,7 @@ impl BlasterServer {
         Ok(Self {
             socket: Arc::new(socket),
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            token_key: RandomState::new(),
         })
     }
 
@@ -117,7 +130,8 @@ impl BlasterServer {
             }
         });
 
-        let mut buf = vec![0u8; 4096];
+        // Any datagram must fit whole, or its bytes are under-counted.
+        let mut buf = vec![0u8; u16::MAX as usize];
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => {
@@ -165,9 +179,23 @@ impl BlasterServer {
                 target_rate_bps,
                 payload_size,
                 duration_ms,
+                token,
             } => {
-                self.handle_start(peer, mode, target_rate_bps, payload_size, duration_ms)
-                    .await;
+                let expected = self.token_for(peer);
+                let accepted = token == expected;
+                // Reply before the sender starts, so the reply can't be
+                // overtaken by data.
+                let reply = if accepted {
+                    BlasterPacket::Started
+                } else {
+                    BlasterPacket::Challenge { token: expected }
+                };
+                if let Err(e) = self.socket.send_to(&reply.encode_to_vec(None), peer).await {
+                    debug!("START reply to {peer} failed: {e}");
+                }
+                if accepted {
+                    self.handle_start(peer, mode, target_rate_bps, payload_size, duration_ms);
+                }
             }
             BlasterPacket::Data { seq, send_ts_us } => {
                 self.handle_data(peer, seq, send_ts_us, payload_len as u64, recv_ts);
@@ -186,8 +214,10 @@ impl BlasterServer {
             }
             BlasterPacket::Pong { .. }
             | BlasterPacket::Report { .. }
+            | BlasterPacket::Challenge { .. }
+            | BlasterPacket::Started
             | BlasterPacket::HelloAck { .. } => {
-                // Server-bound; clients send these. Ignore.
+                // Only servers send these. Ignore.
             }
         }
     }
@@ -212,7 +242,13 @@ impl BlasterServer {
         }
     }
 
-    async fn handle_start(
+    /// The token a client at `peer` must present to start a session. Never 0,
+    /// which clients use to ask for one.
+    fn token_for(&self, peer: SocketAddr) -> u64 {
+        self.token_key.hash_one(peer).max(1)
+    }
+
+    fn handle_start(
         &self,
         peer: SocketAddr,
         mode: Mode,
@@ -220,6 +256,10 @@ impl BlasterServer {
         payload_size: u32,
         duration_ms: u64,
     ) {
+        let duration = Duration::from_millis(duration_ms).min(MAX_SESSION_DURATION);
+        let payload_size = (payload_size as usize).min(MAX_UDP_PAYLOAD_SIZE);
+        let bucket = (duration / 100).max(Duration::from_millis(100));
+
         // Admit-or-evict. We also reset any prior session for this peer
         // so a re-tested client gets fresh stats. Dropping the removed
         // sessions cancels their download senders (see `impl Drop for Session`).
@@ -252,6 +292,8 @@ impl BlasterServer {
                     last_seen: Instant::now(),
                     rx: ReceiveStats::default(),
                     download_handle: None,
+                    started: Instant::now(),
+                    arrivals: ArrivalSeries::with_width(bucket),
                     cancel: cancel.clone(),
                 },
             );
@@ -273,8 +315,8 @@ impl BlasterServer {
                 socket,
                 peer,
                 target_rate_bps,
-                payload_size as usize,
-                Duration::from_millis(duration_ms),
+                payload_size,
+                duration,
                 cancel,
             ));
             if let Some(s) = self.sessions.lock().get_mut(&peer) {
@@ -298,19 +340,25 @@ impl BlasterServer {
             // STP-era DoS vector we fixed earlier.
             return;
         };
-        sess.last_seen = Instant::now();
+        let now = Instant::now();
+        sess.last_seen = now;
+        sess.arrivals.record_bounded(
+            now.duration_since(sess.started),
+            payload_bytes,
+            MAX_REPORT_BUCKETS,
+        );
         sess.rx.record(seq, payload_bytes, send_ts_us, recv_ts_us);
     }
 
+    /// Answer FIN with the session's totals. The session stays until it is
+    /// reaped or restarted, so a client whose REPORT got lost can ask again.
     async fn handle_fin(&self, peer: SocketAddr) {
         let report = {
             let mut sessions = self.sessions.lock();
-            let Some(sess) = sessions.remove(&peer) else {
+            let Some(sess) = sessions.get_mut(&peer) else {
                 return;
             };
-            if let Some(h) = &sess.download_handle {
-                h.abort();
-            }
+            sess.cancel.cancel();
             BlasterPacket::Report {
                 received: sess.rx.received,
                 bytes_received: sess.rx.bytes_received,
@@ -318,14 +366,11 @@ impl BlasterServer {
                 out_of_order: sess.rx.out_of_order,
                 jitter_us: sess.rx.jitter_us(),
                 duplicates: sess.rx.duplicates,
+                arrivals: sess.arrivals.clone(),
             }
         };
-        let bytes = report.encode_to_vec(None);
-        // Send a few copies to mitigate report-packet loss on lossy
-        // links. The client deduplicates by ignoring repeated REPORT messages.
-        for _ in 0..3 {
-            let _ = self.socket.send_to(&bytes, peer).await;
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        if let Err(e) = self.socket.send_to(&report.encode_to_vec(None), peer).await {
+            debug!("REPORT to {peer} failed: {e}");
         }
     }
 }
@@ -347,39 +392,17 @@ async fn download_sender(
     // re-copying the payload.
     let mut packet = DataPacketWriter::new(&payload);
 
-    let inter_packet_delay = if target_rate_bps > 0 {
-        // bytes per second from bps; seconds per packet from that.
-        let bytes_per_sec = target_rate_bps as f64 / 8.0;
-        let secs_per_packet = (payload_size as f64) / bytes_per_sec.max(1.0);
-        Some(Duration::from_secs_f64(secs_per_packet))
-    } else {
-        None // saturate
-    };
-
+    let mut pacer = Pacer::new(target_rate_bps);
     let start = Instant::now();
     let mut seq: u64 = 1;
-    while start.elapsed() < duration {
-        // Bail if the session was evicted (FIN, idle reap, re-START, shutdown).
-        // A relaxed atomic load — no per-packet mutex on the session map.
-        if cancel.is_cancelled() {
-            break;
-        }
-
+    while start.elapsed() < duration && !cancel.is_cancelled() {
         let bytes = packet.frame(seq, now_us());
         if let Err(e) = socket.send_to(bytes, peer).await {
             debug!("blaster download send_to {} failed: {}", peer, e);
             break;
         }
         seq += 1;
-
-        if let Some(d) = inter_packet_delay {
-            tokio::time::sleep(d).await;
-        } else {
-            // Yield occasionally so we don't monopolize the runtime.
-            if seq.is_multiple_of(256) {
-                tokio::task::yield_now().await;
-            }
-        }
+        pacer.sent(payload_size as u64).await;
     }
 
     // End the session. The client should also send FIN to collect a
@@ -391,12 +414,4 @@ async fn download_sender(
 pub async fn run_udp_server(addr: impl ToSocketAddrs, cancel: CancellationToken) -> Result<()> {
     let server = BlasterServer::new(addr, None).await?;
     server.run(cancel).await
-}
-
-// Backwards-compat shim. The Bytes import is unused in the new
-// protocol; this re-export keeps old call sites compiling without
-// touching the rest of the tree. Remove on the next major.
-#[allow(dead_code)]
-fn _bytes_marker() -> Bytes {
-    Bytes::new()
 }

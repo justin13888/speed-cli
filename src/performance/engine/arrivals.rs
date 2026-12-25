@@ -51,6 +51,13 @@ impl ArrivalSeries {
         self.end_us = self.end_us.max(us);
     }
 
+    /// Like [`record`](Self::record), folding anything beyond the first `max`
+    /// buckets into the last of them.
+    pub fn record_bounded(&mut self, elapsed: Duration, bytes: u64, max: usize) {
+        let limit = Duration::from_micros(self.width_us * max as u64 - 1);
+        self.record(elapsed.min(limit), bytes);
+    }
+
     pub fn total_bytes(&self) -> u64 {
         self.buckets.iter().sum()
     }

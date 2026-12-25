@@ -8,8 +8,9 @@ use tracing::{error, info, trace};
 
 use clap::Parser;
 use speed_cli::ClientMode;
+use speed_cli::TestType;
 use speed_cli::cli::{Cli, Commands};
-use speed_cli::constants::MAX_HTTP_UPLOAD_SIZE;
+use speed_cli::constants::{DEFAULT_UDP_RATE_MBPS, MAX_HTTP_UPLOAD_SIZE};
 use speed_cli::control::{
     ControlServerConfig, EnabledProtocols, PortOverrides, ServerManifest, ServerRuntime,
     TestTransport, bind_all, perform_handshake, run_control_server,
@@ -76,7 +77,12 @@ async fn main() -> Result<()> {
                     speed_cli::report::ThroughputAccounting::Wire
                 }
             };
-            let target_rate_bps: u64 = target_rate_mbps.saturating_mul(1_000_000);
+            let target_rate_bps = target_rate_mbps
+                .unwrap_or(match test_type {
+                    TestType::LatencyUnderLoad => 0,
+                    _ => DEFAULT_UDP_RATE_MBPS,
+                })
+                .saturating_mul(1_000_000);
 
             let mode = protocol;
 

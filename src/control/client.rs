@@ -14,6 +14,7 @@ use eyre::{Result, eyre};
 use crate::CongestionAlgorithm;
 use crate::constants::PROTOCOL_VERSION;
 use crate::control::manifest::{ServerManifest, TestTransport};
+use crate::utils::net::host_port;
 
 /// Outcome of a successful handshake: the server's manifest plus the
 /// host the client used to reach the control endpoint.
@@ -65,7 +66,7 @@ impl Handshake {
 /// Fetch and validate the control manifest. Hard-errors on a protocol
 /// version mismatch.
 pub async fn perform_handshake(server: &str, control_port: u16) -> Result<Handshake> {
-    let url = format!("http://{server}:{control_port}/manifest");
+    let url = format!("http://{}/manifest", host_port(server, control_port));
 
     let client = reqwest::Client::builder()
         // A proxy would answer for the server, or refuse a private address.
