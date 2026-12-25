@@ -68,6 +68,8 @@ pub async fn perform_handshake(server: &str, control_port: u16) -> Result<Handsh
     let url = format!("http://{server}:{control_port}/manifest");
 
     let client = reqwest::Client::builder()
+        // A proxy would answer for the server, or refuse a private address.
+        .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|e| eyre!("failed to build control HTTP client: {e}"))?;

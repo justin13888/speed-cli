@@ -194,6 +194,9 @@ async fn create_http_client(
     ensure_crypto_provider();
 
     let mut builder = ClientBuilder::new()
+        // Measure the path to the server, never the path to whatever proxy
+        // HTTP_PROXY happens to name.
+        .no_proxy()
         .connect_timeout(Duration::from_secs(10))
         .pool_idle_timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(100)
