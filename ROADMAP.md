@@ -48,19 +48,6 @@ the syscall savings are partial.
 **Revisit when:** rustls/kTLS integration stabilizes; evaluate together
 with io_uring.
 
-### musl static release targets
-
-**Why not now:** HTTP/3 (reqwest's unstable feature) + aws-lc-rs are
-fragile to build on musl / cross targets (see the matrix comment in
-`.github/workflows/release-binaries.yml`).
-
-**Revisit when:** those build issues are confirmed fixed. When musl
-lands, the `mimalloc` default feature becomes load-bearing rather than
-nice-to-have: musl's default malloc is slow under multithreaded
-allocation, and the allocator is the classic musl performance trap.
-Porting the HTTP/3 client off reqwest (tracked separately) would also
-unblock this.
-
 ### TCP BBR
 
 **Why not:** excluded by design, not deferred. TCP congestion control
@@ -95,8 +82,8 @@ planned QUIC-based UDP mode above.
 
 ### UDP pacing granularity
 
-The blaster paces with `tokio::time::sleep` (~1 ms resolution), so
-pacing above ~100 Mbps per stream is approximate; parallel streams
-raise the aggregate ceiling, and `--target-rate-mbps 0` (saturate)
-sidesteps pacing entirely. A timer-wheel or busy-wait pacer is possible
-but has not been worth the CPU cost so far.
+The blaster keeps to a schedule rather than sleeping a fixed gap per packet, so
+the average rate is accurate, but the timer's ~1 ms resolution means packets
+leave in bursts of about 1 ms. On a path with very short queues those bursts can
+cause loss that a smoother sender would not see. A busy-wait pacer would fix
+that and has not been worth the CPU cost so far.

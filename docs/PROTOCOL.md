@@ -1,7 +1,7 @@
 # Wire protocol
 
 This documents the on-the-wire formats `speed-cli` uses. The control
-`PROTOCOL_VERSION` is `1`; a client refuses to test against a server advertising
+`PROTOCOL_VERSION` is `2`; a client refuses to test against a server advertising
 a different version.
 
 ## Control endpoint (HTTP/1.1)
@@ -63,6 +63,19 @@ the test mode, then streams data:
 | `'U'` | upload (client sends) |
 | `'F'` | full-duplex (both directions on one connection) |
 | `'P'` | latency ping/pong |
+| `'R'` | report on an earlier upload (see below) |
+
+`'U'` and `'F'` are followed by a random 16-byte session id. The server records
+how many bytes arrived in each 100 ms since the command. When the time is up the
+client resets the data connection and collects that timeline over a new one:
+
+```
+client → server:  'R' (1 byte) │ session id (16 bytes)
+server → client:  u32-BE len │ CBOR(ArrivalSeries { width_us, end_us, buckets })
+```
+
+A timeline can be collected once. `end_us` is when the last byte arrived, so a
+partial final bucket isn't mistaken for a slow one.
 
 Raw QUIC mirrors this over bidirectional streams (one command per stream),
 negotiated with a dedicated ALPN.
@@ -76,26 +89,37 @@ interarrival jitter. Every packet starts with a 32-bit magic `0x424C5354`
 
 | Kind | Name | Payload (after magic+kind) |
 |------|------|-----|
-| 1 | `START` | mode(u8), pad(2), target_rate_bps(u64), payload_size(u32), duration_ms(u64) |
+| 1 | `START` | mode(u8), pad(2), target_rate_bps(u64), payload_size(u32), duration_ms(u64), token(u64) |
 | 2 | `DATA` | pad(3), seq(u64), send_ts_us(u64), then the payload |
 | 3 | `FIN` | — |
-| 4 | `REPORT` | pad(3), received(u64), bytes_received(u64), lost(u64), out_of_order(u64), jitter_us(u64), duplicates(u64) |
+| 4 | `REPORT` | pad(3), received(u64), bytes_received(u64), lost(u64), out_of_order(u64), jitter_us(u64), duplicates(u64), width_us(u64), end_us(u64), count(u16), count × bytes(u64) |
 | 5 / 6 | `PING` / `PONG` | pad(3), send_ts_us(u64) |
 | 7 | `HELLO` | pad(3), t_send_us(u64), id_len(u16), CBOR(PeerIdentity) |
 | 8 | `HELLO_ACK` | pad(3), server_epoch_us(u64), id_len(u16), CBOR(PeerIdentity), addr_len(u16), CBOR(SocketAddr) |
+| 9 | `CHALLENGE` | token(u64) |
+| 10 | `STARTED` | — |
+
+A session starts only once the client proves it receives packets at its source
+address. It sends `START` with token 0, the server answers `CHALLENGE`, and the
+client repeats `START` with that token and waits for `STARTED`. Otherwise a
+forged source address could aim a download at a third party.
+
+`REPORT` answers every `FIN` and carries at most 120 arrival intervals. The
+client computes upload loss from what it sent, since the server can't see
+packets lost after the last one it received. `PING` may be padded, which the
+client uses to check that datagrams fit the path MTU.
 
 Timestamps are `SystemTime` microseconds. Jitter only ever uses the *difference*
 of consecutive one-way transit samples, so the constant clock offset between the
 two hosts cancels (per RFC 3550) and no clock synchronization is required.
-Decoding tolerates a missing trailing `duplicates` field so newer servers can
-report to older peers.
 
 ## HTTP (1.1 / h2c / HTTP/2-TLS / HTTP/3)
 
 The HTTP servers expose:
 
 - `GET /download?size=<bytes>&chunk_size=<bytes>` — streamed synthetic body.
-- `POST /upload` — body is drained and measured.
+- `POST /upload` — body is drained; the response is its arrival
+  timeline as JSON (`ArrivalSeries`, as above).
 - `GET /latency` — minimal response for RTT probing.
 - `GET /info` — server info; the server identity travels in the
   `x-speed-cli-server-id` response header as base64url-encoded CBOR.

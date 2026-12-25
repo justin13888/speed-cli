@@ -110,10 +110,6 @@ Releases auto-update the formula in
      depends_on "rust" => :build
 
      def install
-       # speed-cli enables reqwest's HTTP/3, which reqwest gates behind this cfg.
-       # The repo's .cargo/config.toml sets it, but `cargo install` ignores that
-       # file, so set it explicitly here.
-       ENV["RUSTFLAGS"] = "--cfg reqwest_unstable"
        system "cargo", "install", *std_cargo_args
      end
 
