@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use crate::CongestionAlgorithm;
 use crate::constants::{QUIC_CONNECTION_WINDOW, QUIC_STREAM_WINDOW};
+use crate::performance::udp::{SOCKET_BUFFER_BYTES, tune_socket_buffers};
 
 /// ALPN identifier for the raw-QUIC test protocol.
 pub const QUIC_RAW_ALPN: &[u8] = b"speedcli-quic-raw";
@@ -41,4 +42,17 @@ pub fn quic_transport_config(congestion: CongestionAlgorithm) -> Arc<quinn::Tran
         .receive_window(QUIC_CONNECTION_WINDOW.into())
         .send_window(QUIC_CONNECTION_WINDOW.into());
     Arc::new(transport)
+}
+
+/// Build an endpoint on `socket` with buffers big enough for a fast, long
+/// path. quinn leaves the OS default (about 200 KB on Linux), which overflows
+/// on a burst and makes the test report a lossy link.
+pub fn quic_endpoint(
+    socket: std::net::UdpSocket,
+    server: Option<quinn::ServerConfig>,
+) -> eyre::Result<quinn::Endpoint> {
+    tune_socket_buffers(&socket, SOCKET_BUFFER_BYTES);
+    let runtime = Arc::new(quinn::TokioRuntime);
+    quinn::Endpoint::new(quinn::EndpointConfig::default(), server, socket, runtime)
+        .map_err(|e| eyre::eyre!("QUIC endpoint: {e}"))
 }

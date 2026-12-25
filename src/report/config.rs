@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::constants::DEFAULT_CHUNK_SIZE;
 use crate::report::ThroughputAccounting;
 use crate::utils::format::format_bytes;
-use crate::utils::net::host_port;
+use crate::utils::net::{LocalBind, host_port};
 use crate::{
     CongestionAlgorithm, TestType,
     constants::{
@@ -96,6 +96,9 @@ pub struct TcpTestConfig {
     /// better for TCP — a fixed size disables Linux receive autotuning.
     #[serde(default)]
     pub socket_buffer: Option<usize>,
+    /// Source address / interface the client sent from.
+    #[serde(default)]
+    pub local: LocalBind,
 }
 
 fn default_tcp_read_buffer() -> usize {
@@ -130,7 +133,13 @@ impl TcpTestConfig {
             warmup: DEFAULT_WARMUP,
             accounting: ThroughputAccounting::Goodput,
             socket_buffer: None,
+            local: LocalBind::default(),
         }
+    }
+
+    pub fn with_local(mut self, local: LocalBind) -> Self {
+        self.local = local;
+        self
     }
 
     pub fn with_warmup(mut self, warmup: Duration) -> Self {
@@ -173,6 +182,9 @@ pub struct QuicTestConfig {
     /// before the knob existed (correct — cubic was the only option).
     #[serde(default)]
     pub congestion: CongestionAlgorithm,
+    /// Source address / interface the client sent from.
+    #[serde(default)]
+    pub local: LocalBind,
 }
 
 impl QuicTestConfig {
@@ -203,7 +215,13 @@ impl QuicTestConfig {
             warmup: DEFAULT_WARMUP,
             accounting: ThroughputAccounting::Goodput,
             congestion: CongestionAlgorithm::default(),
+            local: LocalBind::default(),
         }
+    }
+
+    pub fn with_local(mut self, local: LocalBind) -> Self {
+        self.local = local;
+        self
     }
 
     pub fn with_warmup(mut self, warmup: Duration) -> Self {
@@ -247,6 +265,9 @@ pub struct UdpTestConfig {
     /// autotuning, so a large buffer is always right.
     #[serde(default)]
     pub socket_buffer: Option<usize>,
+    /// Source address / interface the client sent from.
+    #[serde(default)]
+    pub local: LocalBind,
 }
 
 impl UdpTestConfig {
@@ -297,7 +318,13 @@ impl UdpTestConfig {
             accounting: ThroughputAccounting::Goodput,
             target_rate_bps: 0,
             socket_buffer: None,
+            local: LocalBind::default(),
         }
+    }
+
+    pub fn with_local(mut self, local: LocalBind) -> Self {
+        self.local = local;
+        self
     }
 
     pub fn with_warmup(mut self, warmup: Duration) -> Self {
@@ -346,6 +373,9 @@ pub struct HttpTestConfig {
     /// and ignore this. Back-fills to cubic for old reports.
     #[serde(default)]
     pub congestion: CongestionAlgorithm,
+    /// Source address / interface the client sent from.
+    #[serde(default)]
+    pub local: LocalBind,
 }
 
 impl HttpTestConfig {
@@ -388,7 +418,13 @@ impl HttpTestConfig {
             warmup: DEFAULT_WARMUP,
             accounting: ThroughputAccounting::Goodput,
             congestion: CongestionAlgorithm::default(),
+            local: LocalBind::default(),
         }
+    }
+
+    pub fn with_local(mut self, local: LocalBind) -> Self {
+        self.local = local;
+        self
     }
 
     pub fn with_warmup(mut self, warmup: Duration) -> Self {
@@ -438,6 +474,14 @@ impl Display for QuicTestConfig {
             "Port".bright_blue().bold(),
             self.port.to_string().yellow()
         )?;
+        if !self.local.is_unset() {
+            writeln!(
+                f,
+                "  {}: {}",
+                "Source".bright_blue().bold(),
+                self.local.to_string().cyan()
+            )?;
+        }
         writeln!(
             f,
             "  {}: {}",
@@ -493,6 +537,14 @@ impl Display for TcpTestConfig {
             "Port".bright_blue().bold(),
             self.port.to_string().yellow()
         )?;
+        if !self.local.is_unset() {
+            writeln!(
+                f,
+                "  {}: {}",
+                "Source".bright_blue().bold(),
+                self.local.to_string().cyan()
+            )?;
+        }
         writeln!(
             f,
             "  {}: {}",
@@ -542,6 +594,14 @@ impl Display for UdpTestConfig {
             "Port".bright_blue().bold(),
             self.port.to_string().yellow()
         )?;
+        if !self.local.is_unset() {
+            writeln!(
+                f,
+                "  {}: {}",
+                "Source".bright_blue().bold(),
+                self.local.to_string().cyan()
+            )?;
+        }
         writeln!(
             f,
             "  {}: {}",
@@ -589,6 +649,14 @@ impl Display for HttpTestConfig {
             "Server URL".bright_blue().bold(),
             self.server_url.cyan()
         )?;
+        if !self.local.is_unset() {
+            writeln!(
+                f,
+                "  {}: {}",
+                "Source".bright_blue().bold(),
+                self.local.to_string().cyan()
+            )?;
+        }
         writeln!(
             f,
             "  {}: {}",

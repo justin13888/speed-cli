@@ -15,7 +15,7 @@ use crate::CongestionAlgorithm;
 use crate::performance::engine::{Arrivals, SessionStore};
 use crate::performance::handshake::{read_session, server_hello_io, server_report_io};
 use crate::performance::http::payload::chunk_of;
-use crate::performance::quic::{QUIC_RAW_ALPN, quic_transport_config};
+use crate::performance::quic::{QUIC_RAW_ALPN, quic_endpoint, quic_transport_config};
 use crate::utils::tls::TlsMaterial;
 
 /// Configuration for the raw-QUIC server.
@@ -38,7 +38,9 @@ pub fn bind_quic(addr: SocketAddr, cfg: &QuicServerConfig) -> Result<(quinn::End
         .map_err(|e| eyre!("raw-QUIC crypto config: {e}"))?;
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic));
     server_config.transport_config(quic_transport_config(cfg.congestion));
-    let endpoint = quinn::Endpoint::server(server_config, addr)
+    let endpoint = std::net::UdpSocket::bind(addr)
+        .map_err(eyre::Report::from)
+        .and_then(|socket| quic_endpoint(socket, Some(server_config)))
         .map_err(|e| eyre!("raw-QUIC endpoint bind on {addr}: {e}"))?;
     let port = endpoint
         .local_addr()

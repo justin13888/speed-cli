@@ -14,7 +14,8 @@ use eyre::{Result, eyre};
 use crate::CongestionAlgorithm;
 use crate::constants::PROTOCOL_VERSION;
 use crate::control::manifest::{ServerManifest, TestTransport};
-use crate::utils::net::host_port;
+use crate::performance::http::transport::root_cause;
+use crate::utils::net::{LocalBind, host_port};
 
 /// Outcome of a successful handshake: the server's manifest plus the
 /// host the client used to reach the control endpoint.
@@ -65,13 +66,25 @@ impl Handshake {
 
 /// Fetch and validate the control manifest. Hard-errors on a protocol
 /// version mismatch.
-pub async fn perform_handshake(server: &str, control_port: u16) -> Result<Handshake> {
+pub async fn perform_handshake(
+    server: &str,
+    control_port: u16,
+    local: &LocalBind,
+) -> Result<Handshake> {
+    local.check()?;
     let url = format!("http://{}/manifest", host_port(server, control_port));
 
-    let client = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         // A proxy would answer for the server, or refuse a private address.
         .no_proxy()
-        .timeout(Duration::from_secs(5))
+        .local_address(local.addr)
+        .timeout(Duration::from_secs(5));
+    #[cfg(target_os = "linux")]
+    let builder = match &local.interface {
+        Some(interface) => builder.interface(interface),
+        None => builder,
+    };
+    let client = builder
         .build()
         .map_err(|e| eyre!("failed to build control HTTP client: {e}"))?;
 
@@ -79,7 +92,7 @@ pub async fn perform_handshake(server: &str, control_port: u16) -> Result<Handsh
         .get(&url)
         .send()
         .await
-        .map_err(|e| eyre!("control handshake to {url} failed: {e}"))?;
+        .map_err(|e| eyre!("control handshake to {url} failed: {}", root_cause(&e)))?;
 
     if !resp.status().is_success() {
         return Err(eyre!(

@@ -1,9 +1,8 @@
+use axum::http::HeaderMap;
 use chrono::Utc;
 use colored::Colorize as _;
 use eyre::{Context, Result};
-use futures::stream::StreamExt;
-
-use reqwest::{Client, ClientBuilder};
+use reqwest::ClientBuilder;
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use std::{
     sync::Once,
@@ -13,17 +12,15 @@ use tokio::time::sleep;
 use tracing::trace;
 
 use crate::{
-    CongestionAlgorithm, TestType,
-    constants::{
-        HTTP2_CONNECTION_WINDOW, HTTP2_MAX_FRAME_SIZE, HTTP2_STREAM_WINDOW, QUIC_CONNECTION_WINDOW,
-        QUIC_STREAM_WINDOW,
-    },
+    TestType,
+    constants::{HTTP2_CONNECTION_WINDOW, HTTP2_MAX_FRAME_SIZE, HTTP2_STREAM_WINDOW},
     performance::engine::{
         ArrivalSeries, LatencyStatsCollector, ProgressBarType, StreamOutput, StreamRecorder,
         ThroughputStatsCollector, collect_streams, create_progress_bar, offset_us, random_payload,
     },
     performance::http::HttpVersion,
     performance::http::server::decode_base64_urlsafe,
+    performance::http::transport::HttpClient,
     report::{
         ConnectionError, ConnectionTimings, HttpTestConfig, LatencyMeasurement, LatencyResult,
         NetworkTestResult, PeerIdentity, TestReport, ThroughputResult,
@@ -33,19 +30,8 @@ use crate::{
 
 const SERVER_ID_HEADER: &str = "x-speed-cli-server-id";
 
-/// reqwest routes a request to its HTTP/3 transport only when the
-/// request's version is explicitly `HTTP_3` — `http3_prior_knowledge()`
-/// alone is not enough. Apply that version for the HTTP/3 mode.
-fn apply_version(rb: reqwest::RequestBuilder, version: HttpVersion) -> reqwest::RequestBuilder {
-    if matches!(version, HttpVersion::HTTP3) {
-        rb.version(reqwest::Version::HTTP_3)
-    } else {
-        rb
-    }
-}
-
-fn parse_server_identity(resp: &reqwest::Response) -> Option<PeerIdentity> {
-    let value = resp.headers().get(SERVER_ID_HEADER)?.to_str().ok()?;
+fn parse_server_identity(headers: &HeaderMap) -> Option<PeerIdentity> {
+    let value = headers.get(SERVER_ID_HEADER)?.to_str().ok()?;
     let bytes = decode_base64_urlsafe(value)?;
     ciborium::from_reader::<PeerIdentity, _>(bytes.as_slice()).ok()
 }
@@ -74,42 +60,23 @@ pub async fn run_http_test(config: HttpTestConfig) -> Result<TestReport> {
 
     let mut result = NetworkTestResult::new_http().with_accounting(config.accounting);
 
-    let client = create_http_client(&config.http_version, config.congestion).await?;
+    let client = create_http_client(&config).await?;
 
     let info_url = format!("{}/info", config.server_url);
-    let server_identity: Option<PeerIdentity>;
-    let preflight_remote = match tokio::time::timeout(
-        Duration::from_secs(5),
-        apply_version(client.get(&info_url), config.http_version).send(),
-    )
-    .await
-    {
-        Ok(Ok(resp)) if resp.status().is_success() => {
-            tracing::debug!("Server pre-flight check passed: {}", info_url);
-            server_identity = parse_server_identity(&resp);
-            resp.remote_addr()
-        }
-        Ok(Ok(resp)) => {
-            return Err(eyre::eyre!(
-                "Server pre-flight check returned status {} for {}",
-                resp.status(),
-                info_url
-            ));
-        }
-        Ok(Err(e)) => {
-            return Err(eyre::eyre!(
-                "Server pre-flight check failed for {}: {}",
-                info_url,
-                e
-            ));
-        }
-        Err(_) => {
-            return Err(eyre::eyre!(
-                "Server pre-flight check timed out after 5s ({})",
-                info_url
-            ));
-        }
-    };
+    let (server_identity, preflight_remote) =
+        match tokio::time::timeout(Duration::from_secs(5), client.get(&info_url)).await {
+            Ok(Ok((head, _))) => (parse_server_identity(&head.headers), head.remote_addr),
+            Ok(Err(e)) => {
+                return Err(eyre::eyre!(
+                    "Server pre-flight check failed for {info_url}: {e}"
+                ));
+            }
+            Err(_) => {
+                return Err(eyre::eyre!(
+                    "Server pre-flight check timed out after 5s ({info_url})"
+                ));
+            }
+        };
 
     // Time to first byte on a warmed connection: the pre-flight above already
     // established the TCP/TLS (or QUIC) connection, so this probe's
@@ -120,11 +87,7 @@ pub async fn run_http_test(config: HttpTestConfig) -> Result<TestReport> {
     {
         let probe_start = Instant::now();
         let latency_url = format!("{}/latency", config.server_url);
-        if apply_version(client.head(&latency_url), config.http_version)
-            .send()
-            .await
-            .is_ok()
-        {
+        if client.head(&latency_url).await.is_ok() {
             result.connection = Some(ConnectionTimings {
                 ttfb_us: Some(probe_start.elapsed().as_micros() as u64),
                 ..Default::default()
@@ -135,14 +98,9 @@ pub async fn run_http_test(config: HttpTestConfig) -> Result<TestReport> {
     let transfer = Transfer::new(&client, &config);
     match config.test_type {
         TestType::LatencyOnly => {
-            result.latency = measure_http_latency(
-                &client,
-                &config.server_url,
-                config.duration,
-                config.warmup,
-                config.http_version,
-            )
-            .await?;
+            result.latency =
+                measure_http_latency(&client, &config.server_url, config.duration, config.warmup)
+                    .await?;
         }
         TestType::Download => {
             for &size in &config.payload_sizes {
@@ -189,11 +147,11 @@ pub async fn run_http_test(config: HttpTestConfig) -> Result<TestReport> {
     Ok(report)
 }
 
-async fn create_http_client(
-    version: &HttpVersion,
-    congestion: CongestionAlgorithm,
-) -> Result<Client> {
+async fn create_http_client(config: &HttpTestConfig) -> Result<HttpClient> {
     ensure_crypto_provider();
+    if matches!(config.http_version, HttpVersion::HTTP3) {
+        return HttpClient::connect_h3(config).await;
+    }
 
     let mut builder = ClientBuilder::new()
         // Measure the path to the server, never the path to whatever proxy
@@ -205,9 +163,15 @@ async fn create_http_client(
         .tcp_keepalive(Duration::from_secs(60))
         .tcp_nodelay(true)
         .use_rustls_tls()
-        .danger_accept_invalid_certs(true);
+        .danger_accept_invalid_certs(true)
+        .local_address(config.local.addr);
 
-    match version {
+    #[cfg(target_os = "linux")]
+    if let Some(interface) = &config.local.interface {
+        builder = builder.interface(interface);
+    }
+
+    match config.http_version {
         HttpVersion::HTTP1 => {
             builder = builder.http1_only();
         }
@@ -230,30 +194,18 @@ async fn create_http_client(
                 .http2_initial_connection_window_size(HTTP2_CONNECTION_WINDOW)
                 .http2_max_frame_size(HTTP2_MAX_FRAME_SIZE);
         }
-        HttpVersion::HTTP3 => {
-            builder = builder
-                .http3_prior_knowledge()
-                .http3_stream_receive_window(QUIC_STREAM_WINDOW.into())
-                .http3_conn_receive_window(QUIC_CONNECTION_WINDOW.into())
-                .http3_send_window(QUIC_CONNECTION_WINDOW.into());
-            // Client-side controller governs upload; the server's
-            // BBR-configured listener (chosen by port during the
-            // handshake) governs download.
-            if congestion == CongestionAlgorithm::Bbr {
-                builder = builder.http3_congestion_bbr();
-            }
-        }
+        HttpVersion::HTTP3 => unreachable!("handled above"),
     }
 
-    builder.build().context("Failed to create HTTP client")
+    let client = builder.build().context("Failed to create HTTP client")?;
+    Ok(HttpClient::Tcp(client))
 }
 
 async fn measure_http_latency(
-    client: &Client,
+    client: &HttpClient,
     server_url: &str,
     duration: Duration,
     warmup: Duration,
-    version: HttpVersion,
 ) -> Result<Option<LatencyResult>> {
     let url = format!("{server_url}/latency");
     let mut measurements = Vec::new();
@@ -268,7 +220,7 @@ async fn measure_http_latency(
         let request_start = Instant::now();
         let t_start_us = offset_us(start, request_start);
         let in_warmup = start.elapsed() < warmup;
-        match stall_guard(apply_version(client.head(&url), version).send()).await {
+        match stall_guard(client.head(&url)).await {
             Ok(_response) => {
                 let rtt_us = request_start.elapsed().as_micros() as u64;
                 let measurement = LatencyMeasurement::success(t_start_us, rtt_us);
@@ -309,17 +261,16 @@ async fn measure_http_latency(
 /// Parameters shared by the HTTP throughput runs of one test.
 #[derive(Clone)]
 struct Transfer {
-    client: Client,
+    client: HttpClient,
     server_url: String,
     connections: usize,
     chunk_size: usize,
     duration: Duration,
     warmup: Duration,
-    version: HttpVersion,
 }
 
 impl Transfer {
-    fn new(client: &Client, config: &HttpTestConfig) -> Self {
+    fn new(client: &HttpClient, config: &HttpTestConfig) -> Self {
         Self {
             client: client.clone(),
             server_url: config.server_url.clone(),
@@ -327,7 +278,6 @@ impl Transfer {
             chunk_size: config.chunk_size,
             duration: config.duration,
             warmup: config.warmup,
-            version: config.http_version,
         }
     }
 
@@ -437,13 +387,8 @@ impl Transfer {
         recorder: &mut StreamRecorder,
     ) -> std::result::Result<(), ConnectionError> {
         let mut op_start = Instant::now();
-        let request = apply_version(self.client.get(url), self.version).send();
-        let response = stall_guard(request)
-            .await?
-            .error_for_status()
-            .map_err(transfer_error)?;
-        let mut body = response.bytes_stream();
-        while let Some(chunk) = stall_guard(async { body.next().await.transpose() }).await? {
+        let (_, mut body) = stall_guard(self.client.get(url)).await?;
+        while let Some(chunk) = stall_guard(body.chunk()).await? {
             recorder.transferred(op_start, chunk.len() as u64);
             op_start = Instant::now();
             // The caller's timeout can't fire while data is always ready.
@@ -507,19 +452,11 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_FAILURES: u32 = 5;
 const RETRY_DELAY: Duration = Duration::from_millis(200);
 
-fn transfer_error(e: reqwest::Error) -> ConnectionError {
-    if e.is_connect() {
-        ConnectionError::ConnectionFailed(e.to_string())
-    } else {
-        ConnectionError::TransferFailed(e.to_string())
-    }
-}
-
 async fn stall_guard<T>(
-    op: impl Future<Output = reqwest::Result<T>>,
+    op: impl Future<Output = std::result::Result<T, ConnectionError>>,
 ) -> std::result::Result<T, ConnectionError> {
     match tokio::time::timeout(STALL_TIMEOUT, op).await {
-        Ok(result) => result.map_err(transfer_error),
+        Ok(result) => result,
         Err(_) => Err(ConnectionError::Timeout(format!(
             "no progress for {STALL_TIMEOUT:?}"
         ))),
@@ -535,23 +472,14 @@ async fn upload_once(
     chunk: bytes::Bytes,
     deadline: Instant,
 ) -> std::result::Result<ArrivalSeries, ConnectionError> {
-    // No Content-Length: the body may stop short of `payload_size`.
     let body = futures::stream::unfold(payload_size, move |remaining| {
         let next = (remaining > 0 && Instant::now() < deadline).then(|| {
             let n = remaining.min(chunk.len());
-            let bytes = Ok::<_, std::io::Error>(chunk.slice(0..n));
-            (bytes, remaining - n)
+            (chunk.slice(0..n), remaining - n)
         });
         std::future::ready(next)
     });
-    let response = apply_version(transfer.client.post(url), transfer.version)
-        .header("Content-Type", "application/octet-stream")
-        .body(reqwest::Body::wrap_stream(body))
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(transfer_error)?;
-    let reply = response.bytes().await.map_err(transfer_error)?;
+    let reply = transfer.client.post(url, body).await?;
     serde_json::from_slice(&reply)
         .map_err(|e| ConnectionError::TransferFailed(format!("unexpected upload response: {e}")))
 }

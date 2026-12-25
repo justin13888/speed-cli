@@ -11,7 +11,6 @@ pub mod protocol;
 pub mod server;
 
 use socket2::SockRef;
-use tokio::net::UdpSocket;
 use tracing::debug;
 
 /// Requested UDP socket buffer size, per direction. The kernel clamps this to
@@ -26,7 +25,10 @@ pub const SOCKET_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 /// platform that rejects or clamps the request keeps whatever it granted; we
 /// never fail a test over it, but a clamp is surfaced once as an actionable
 /// warning (sysctl hint) because it silently caps measurable throughput.
-pub fn tune_socket_buffers(socket: &UdpSocket, requested: usize) {
+pub fn tune_socket_buffers<'s, S>(socket: &'s S, requested: usize)
+where
+    SockRef<'s>: From<&'s S>,
+{
     let sock = SockRef::from(socket);
     if let Err(e) = sock.set_recv_buffer_size(requested) {
         debug!("UDP set_recv_buffer_size({requested}) failed: {e}");

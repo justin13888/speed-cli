@@ -13,7 +13,7 @@
 //! See [`super::pacer`] for how the rate is held; `target_rate_bps = 0`
 //! ("saturate") lets the kernel + scheduler decide.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -41,7 +41,7 @@ use crate::{
         TestReport, ThroughputResult, UdpRunStats, UdpStatsSide, UdpTestConfig,
     },
     utils::format::format_bytes,
-    utils::net::host_port,
+    utils::net::{LocalBind, host_port},
 };
 
 /// Probe cadence for the latency-under-load stress test (~200 Hz). Tight enough
@@ -67,12 +67,13 @@ pub async fn run_udp_client(config: UdpTestConfig) -> Result<TestReport> {
             .bold()
     );
 
-    let server = resolve_addr(&server_addr).await?;
+    let local = &config.local;
+    let server = local.resolve(&server_addr).await?[0];
 
     // Pre-flight: check the server answers at all, and capture the socket's
     // addresses and the peer's view of us for the report.
     let (preflight_local, preflight_peer, server_hello) = {
-        let socket = bind_for(server).await?;
+        let socket = socket_for(server, local)?;
         socket.connect(server).await?;
         let mut buf = vec![0u8; 4096];
         let mut answered = false;
@@ -105,7 +106,7 @@ pub async fn run_udp_client(config: UdpTestConfig) -> Result<TestReport> {
         )
     };
     if !matches!(config.test_type, TestType::LatencyOnly) {
-        check_path_mtu(server, config.payload_sizes.iter().copied()).await?;
+        check_path_mtu(server, local, config.payload_sizes.iter().copied()).await?;
     }
 
     let start_time = Utc::now();
@@ -122,12 +123,14 @@ pub async fn run_udp_client(config: UdpTestConfig) -> Result<TestReport> {
         target_rate_bps: config.target_rate_bps,
         streams: config.parallel_streams.max(1),
         socket_buffer,
+        local: local.clone(),
     };
 
     match config.test_type {
         TestType::LatencyOnly => {
             result.latency = run_latency(
                 server,
+                local,
                 duration,
                 warmup,
                 Duration::from_millis(100),
@@ -149,6 +152,7 @@ pub async fn run_udp_client(config: UdpTestConfig) -> Result<TestReport> {
             // Idle baseline first: probe at the stress cadence with no load.
             result.latency = run_latency(
                 server,
+                local,
                 baseline,
                 Duration::ZERO,
                 STRESS_PROBE_INTERVAL,
@@ -163,6 +167,7 @@ pub async fn run_udp_client(config: UdpTestConfig) -> Result<TestReport> {
             let (loaded, dl, ul) = tokio::join!(
                 run_latency(
                     server,
+                    local,
                     load,
                     Duration::ZERO,
                     STRESS_PROBE_INTERVAL,
@@ -264,6 +269,7 @@ async fn run_udp_hello(socket: &UdpSocket) -> Option<(PeerIdentity, std::net::So
 
 async fn run_latency(
     server: SocketAddr,
+    local: &LocalBind,
     duration: Duration,
     warmup: Duration,
     probe_interval: Duration,
@@ -273,7 +279,7 @@ async fn run_latency(
     tracing::info!("Measuring UDP latency ({label}) for {duration:?}...");
     let progress_bar = create_progress_bar(ProgressBarType::Latency, duration);
 
-    let socket = bind_for(server).await?;
+    let socket = socket_for(server, local)?;
     socket.connect(server).await?;
     tune_socket_buffers(&socket, socket_buffer);
 
@@ -341,24 +347,13 @@ async fn run_latency(
     }))
 }
 
-/// Resolve a `host:port` string to a single socket address. The throughput
-/// sockets are left unconnected (so the GSO send path can supply an explicit
-/// destination — `sendmsg` with a destination on a *connected* socket fails
-/// with `EISCONN`), so we resolve the peer address once up front.
-async fn resolve_addr(server_addr: &str) -> Result<SocketAddr> {
-    tokio::net::lookup_host(server_addr)
-        .await?
-        .next()
-        .ok_or_else(|| eyre!("UDP: no address for {server_addr}"))
-}
-
-/// Bind an ephemeral socket of the same address family as `server`.
-async fn bind_for(server: SocketAddr) -> std::io::Result<UdpSocket> {
-    let any: IpAddr = match server {
-        SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
-        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
-    };
-    UdpSocket::bind((any, 0)).await
+/// Open an ephemeral socket for talking to `server`.
+///
+/// The throughput sockets stay unconnected so the GSO send path can supply an
+/// explicit destination: `sendmsg` with a destination on a *connected* socket
+/// fails with `EISCONN`.
+fn socket_for(server: SocketAddr, local: &LocalBind) -> std::io::Result<UdpSocket> {
+    UdpSocket::from_std(local.udp_socket(server)?)
 }
 
 /// IP + UDP header bytes in front of each datagram.
@@ -376,6 +371,7 @@ fn max_unfragmented(server: SocketAddr) -> usize {
 /// vanishes, and the test would report a dead or empty link.
 async fn check_path_mtu(
     server: SocketAddr,
+    local: &LocalBind,
     payload_sizes: impl Iterator<Item = usize>,
 ) -> Result<()> {
     let headers = ip_udp_header(server);
@@ -396,7 +392,7 @@ async fn check_path_mtu(
         return Ok(());
     }
 
-    let socket = bind_for(server).await?;
+    let socket = socket_for(server, local)?;
     // Sets don't-fragment, exactly as the test's own sockets have it.
     let _batch = BatchIo::new(&socket)?;
     let sizes: Vec<usize> = (1280 - headers..wanted)
@@ -494,6 +490,7 @@ struct Transfer {
     target_rate_bps: u64,
     streams: usize,
     socket_buffer: usize,
+    local: LocalBind,
 }
 
 impl Transfer {
@@ -609,7 +606,7 @@ impl Transfer {
         start: Instant,
         mut recorder: StreamRecorder,
     ) -> Result<UdpStreamOutput> {
-        let socket = bind_for(self.server).await?;
+        let socket = socket_for(self.server, &self.local)?;
         tune_socket_buffers(&socket, self.socket_buffer);
         // GRO: the kernel coalesces several arriving datagrams into one recv.
         // The socket only ever *sends* small control packets here, so the
@@ -683,7 +680,7 @@ impl Transfer {
         start: Instant,
         mut recorder: StreamRecorder,
     ) -> Result<UdpStreamOutput> {
-        let socket = bind_for(self.server).await?;
+        let socket = socket_for(self.server, &self.local)?;
         tune_socket_buffers(&socket, self.socket_buffer);
         let began = self.begin(&socket, Mode::Upload).await?;
 

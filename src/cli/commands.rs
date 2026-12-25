@@ -1,6 +1,7 @@
 use std::{net::IpAddr, path::PathBuf};
 
 use crate::constants::{DEFAULT_CONTROL_PORT, DEFAULT_UDP_RATE_MBPS};
+use crate::utils::net::LocalBind;
 use crate::{ClientMode, CongestionAlgorithm, TestType};
 use clap::{Subcommand, ValueEnum};
 
@@ -8,6 +9,29 @@ use clap::{Subcommand, ValueEnum};
 pub enum AccountingArg {
     Goodput,
     Wire,
+}
+
+/// Where client traffic leaves this machine.
+#[derive(Debug, Clone, clap::Args)]
+pub struct LocalArgs {
+    /// Send from this local IP address. On Linux this sets the source
+    /// address but not the route; add --interface to pin that too.
+    #[arg(long, value_name = "IP")]
+    bind: Option<IpAddr>,
+
+    /// Send through this network interface, e.g. `wg0` (Linux only; no
+    /// root needed since 5.7).
+    #[arg(long, value_name = "NAME")]
+    interface: Option<String>,
+}
+
+impl From<LocalArgs> for LocalBind {
+    fn from(args: LocalArgs) -> Self {
+        Self {
+            addr: args.bind,
+            interface: args.interface,
+        }
+    }
 }
 
 /// Protocols a server can serve. `Http` enables HTTP/1.1 and h2c; `Https` is
@@ -26,6 +50,9 @@ pub enum ServerProtocol {
 pub enum Commands {
     /// Run as client
     Client {
+        #[command(flatten)]
+        local: LocalArgs,
+
         /// Server hostname or IP address (e.g., 192.168.1.1, google.com).
         #[arg(short, long, default_value = "127.0.0.1")]
         server: String,
@@ -187,6 +214,9 @@ pub enum Commands {
     /// advertises — TCP, UDP, raw QUIC, HTTP/1.1, h2c, HTTP/2-TLS and
     /// HTTP/3 — producing one combined report.
     Suite {
+        #[command(flatten)]
+        local: LocalArgs,
+
         /// Server hostname or IP. Defaults to 127.0.0.1.
         #[arg(short, long, default_value = "127.0.0.1")]
         server: String,

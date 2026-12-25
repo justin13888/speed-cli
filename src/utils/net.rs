@@ -22,10 +22,13 @@
 //!   Buffers are applied *before* bind/connect so accepted sockets
 //!   inherit them and the SYN's window scaling is computed from them.
 
+use std::fmt;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Once;
 
+use serde::{Deserialize, Serialize};
+use socket2::SockRef;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
 /// Accept backlog for test listeners. Far above anything the tool
@@ -108,26 +111,136 @@ pub fn host_port(host: &str, port: u16) -> String {
     }
 }
 
+/// Where a client's traffic leaves this machine.
+///
+/// Both parts are optional and combine. The address alone picks the source IP
+/// but not, on Linux, the route; the interface pins the route.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalBind {
+    #[serde(default)]
+    pub addr: Option<IpAddr>,
+    #[serde(default)]
+    pub interface: Option<String>,
+}
+
+impl fmt::Display for LocalBind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (&self.addr, &self.interface) {
+            (Some(addr), Some(interface)) => write!(f, "{addr} via {interface}"),
+            (Some(addr), None) => write!(f, "{addr}"),
+            (None, Some(interface)) => write!(f, "{interface}"),
+            (None, None) => f.write_str("chosen by the OS"),
+        }
+    }
+}
+
+impl LocalBind {
+    pub fn is_unset(&self) -> bool {
+        self.addr.is_none() && self.interface.is_none()
+    }
+
+    /// Try the binding on a throwaway socket, so a typo or a missing
+    /// permission is one clear error instead of a failure in every test.
+    pub fn check(&self) -> eyre::Result<()> {
+        if self.is_unset() {
+            return Ok(());
+        }
+        let family = match self.addr {
+            Some(IpAddr::V6(_)) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            _ => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        };
+        self.udp_socket(SocketAddr::new(family, 0))
+            .map(drop)
+            .map_err(|e| {
+                let hint = match (e.kind(), &self.interface) {
+                    (io::ErrorKind::Unsupported, _) => "use --bind <address> instead",
+                    (io::ErrorKind::PermissionDenied, Some(_)) => {
+                        "Linux before 5.7 needs root for --interface; use --bind <address> instead"
+                    }
+                    (io::ErrorKind::AddrNotAvailable, _) => {
+                        "that address doesn't belong to this machine"
+                    }
+                    (_, Some(_)) => "check the interface name with `ip link`",
+                    _ => "check the address",
+                };
+                eyre::eyre!("cannot send from {self}: {e} ({hint})")
+            })
+    }
+
+    /// Resolve `host:port`, keeping only addresses reachable from the chosen
+    /// source address's family.
+    pub async fn resolve(&self, addr: &str) -> io::Result<Vec<SocketAddr>> {
+        let found: Vec<_> = tokio::net::lookup_host(addr)
+            .await?
+            .filter(|a| self.addr.is_none_or(|own| own.is_ipv4() == a.is_ipv4()))
+            .collect();
+        if found.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("no usable address for {addr} when sending from {self}"),
+            ));
+        }
+        Ok(found)
+    }
+
+    fn bind_device(&self, socket: SockRef<'_>) -> io::Result<()> {
+        let Some(interface) = &self.interface else {
+            return Ok(());
+        };
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        return socket.bind_device(Some(interface.as_bytes()));
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = (socket, interface);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "--interface is only available on Linux",
+            ))
+        }
+    }
+
+    /// A non-blocking UDP socket for talking to `remote`.
+    pub fn udp_socket(&self, remote: SocketAddr) -> io::Result<std::net::UdpSocket> {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let socket = Socket::new(
+            Domain::for_address(remote),
+            Type::DGRAM,
+            Some(Protocol::UDP),
+        )?;
+        self.bind_device(SockRef::from(&socket))?;
+        let any = match remote {
+            SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        };
+        socket.bind(&SocketAddr::new(self.addr.unwrap_or(any), 0).into())?;
+        socket.set_nonblocking(true)?;
+        Ok(socket.into())
+    }
+}
+
 /// Connect a TCP socket, applying an optional fixed buffer size before
 /// the SYN (SO_RCVBUF must be set pre-connect to influence the
 /// advertised window scaling). Tries every resolved address in order,
 /// like `TcpStream::connect`.
-pub async fn connect_tcp(addr: &str, socket_buffer: Option<usize>) -> io::Result<TcpStream> {
+pub async fn connect_tcp(
+    addr: &str,
+    socket_buffer: Option<usize>,
+    local: &LocalBind,
+) -> io::Result<TcpStream> {
     let mut last_err = None;
-    for sockaddr in tokio::net::lookup_host(addr).await? {
+    for sockaddr in local.resolve(addr).await? {
         let socket = new_socket_for(sockaddr)?;
         apply_buffers(&socket, socket_buffer);
+        local.bind_device(SockRef::from(&socket))?;
+        if let Some(own) = local.addr {
+            socket.bind(SocketAddr::new(own, 0))?;
+        }
         match socket.connect(sockaddr).await {
             Ok(stream) => return Ok(stream),
             Err(e) => last_err = Some(e),
         }
     }
-    Err(last_err.unwrap_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("no addresses resolved for {addr}"),
-        )
-    }))
+    Err(last_err.unwrap_or_else(|| io::ErrorKind::AddrNotAvailable.into()))
 }
 
 /// Actionable message when the kernel granted less than the requested
@@ -183,7 +296,37 @@ pub fn warn_once_on_clamp(kind: &str, requested: usize, granted_recv: usize, gra
 
 #[cfg(test)]
 mod tests {
-    use super::{buffer_clamp_hint, host_port};
+    use super::{LocalBind, buffer_clamp_hint, host_port};
+
+    #[test]
+    fn local_bind_check_accepts_loopback_and_explains_failures() {
+        LocalBind::default().check().unwrap();
+        let own = |addr: &str| LocalBind {
+            addr: Some(addr.parse().unwrap()),
+            interface: None,
+        };
+        own("127.0.0.1").check().unwrap();
+        // TEST-NET-1 is never assigned to a real interface.
+        let err = own("192.0.2.1").check().unwrap_err().to_string();
+        assert!(err.contains("192.0.2.1"), "{err}");
+
+        let missing = LocalBind {
+            addr: None,
+            interface: Some("nope0".into()),
+        };
+        let err = missing.check().unwrap_err().to_string();
+        assert!(err.contains("nope0"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn source_address_restricts_the_family() {
+        let local = LocalBind {
+            addr: Some("127.0.0.1".parse().unwrap()),
+            interface: None,
+        };
+        assert!(local.resolve("127.0.0.1:9").await.is_ok());
+        assert!(local.resolve("[::1]:9").await.is_err());
+    }
 
     #[test]
     fn ipv6_literals_get_brackets() {

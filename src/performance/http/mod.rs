@@ -5,6 +5,7 @@ pub mod client;
 pub mod h3_server;
 pub mod payload;
 pub mod server;
+pub mod transport;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

@@ -28,6 +28,7 @@ use speed_cli::report::{
 use speed_cli::utils::export::{export_extension_supported, export_report, export_report_html};
 use speed_cli::utils::file::can_write;
 use speed_cli::utils::import::{LoadedReport, import_any_report_cbor};
+use speed_cli::utils::net::LocalBind;
 use speed_cli::utils::progress::with_progress_counter;
 use speed_cli::utils::tls::TlsMaterial;
 
@@ -48,6 +49,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Client {
+            local,
             server,
             control_port,
             duration,
@@ -119,8 +121,9 @@ async fn main() -> Result<()> {
                 }
             }
 
+            let local = LocalBind::from(local);
             // Control handshake: discover ports + verify compatibility.
-            let handshake = perform_handshake(&server, control_port).await?;
+            let handshake = perform_handshake(&server, control_port, &local).await?;
 
             let transport = match mode {
                 ClientMode::TCP => TestTransport::TcpRaw,
@@ -151,6 +154,7 @@ async fn main() -> Result<()> {
                         test_sizes,
                     )
                     .with_warmup(warmup)
+                    .with_local(local.clone())
                     .with_accounting(accounting)
                     .with_socket_buffer(socket_buffer);
                     run_tcp_client(config).await?
@@ -165,6 +169,7 @@ async fn main() -> Result<()> {
                         test_sizes,
                     )
                     .with_warmup(warmup)
+                    .with_local(local.clone())
                     .with_accounting(accounting)
                     .with_target_rate_bps(target_rate_bps)
                     .with_socket_buffer(socket_buffer);
@@ -180,6 +185,7 @@ async fn main() -> Result<()> {
                         test_sizes,
                     )
                     .with_warmup(warmup)
+                    .with_local(local.clone())
                     .with_accounting(accounting)
                     .with_congestion(congestion);
                     run_quic_client(config).await?
@@ -203,6 +209,7 @@ async fn main() -> Result<()> {
                         http_version,
                     )
                     .with_warmup(warmup)
+                    .with_local(local.clone())
                     .with_accounting(accounting)
                     .with_congestion(congestion);
                     run_http_test(config).await?
@@ -504,6 +511,7 @@ async fn main() -> Result<()> {
         }
 
         Commands::Suite {
+            local,
             server,
             control_port,
             duration,
@@ -540,6 +548,7 @@ async fn main() -> Result<()> {
                 include_tls: !no_tls,
                 congestion,
                 socket_buffer,
+                local: local.into(),
                 // `server` plus the shared I/O-size defaults come from `new`.
                 ..SuiteConfig::new(server)
             };

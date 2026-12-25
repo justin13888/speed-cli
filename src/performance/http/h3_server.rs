@@ -19,7 +19,7 @@ use crate::constants::DEFAULT_CHUNK_SIZE;
 use crate::performance::engine::ArrivalSeries;
 use crate::performance::http::payload;
 use crate::performance::http::server::{SERVER_ID_HEADER, server_identity_header_value};
-use crate::performance::quic::quic_transport_config;
+use crate::performance::quic::{quic_endpoint, quic_transport_config};
 use crate::utils::tls::TlsMaterial;
 
 /// Configuration for the HTTP/3 server.
@@ -42,7 +42,9 @@ pub fn bind_h3(addr: SocketAddr, cfg: &Http3ServerConfig) -> Result<(quinn::Endp
         .map_err(|e| eyre!("HTTP/3 QUIC crypto config: {e}"))?;
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic));
     server_config.transport_config(quic_transport_config(cfg.congestion));
-    let endpoint = quinn::Endpoint::server(server_config, addr)
+    let endpoint = std::net::UdpSocket::bind(addr)
+        .map_err(eyre::Report::from)
+        .and_then(|socket| quic_endpoint(socket, Some(server_config)))
         .map_err(|e| eyre!("HTTP/3 endpoint bind on {addr}: {e}"))?;
     let port = endpoint
         .local_addr()

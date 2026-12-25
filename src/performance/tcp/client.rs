@@ -25,7 +25,7 @@ use crate::{
         PeerIdentity, TcpTestConfig, TestReport, ThroughputResult,
     },
     utils::format::format_bytes,
-    utils::net::{connect_tcp, host_port},
+    utils::net::{LocalBind, connect_tcp, host_port},
 };
 
 pub async fn run_tcp_client(config: TcpTestConfig) -> Result<TestReport> {
@@ -46,7 +46,7 @@ pub async fn run_tcp_client(config: TcpTestConfig) -> Result<TestReport> {
     let connect_start = Instant::now();
     let (preflight_local, preflight_peer) = match tokio::time::timeout(
         Duration::from_secs(5),
-        connect_tcp(&server_addr, config.socket_buffer),
+        connect_tcp(&server_addr, config.socket_buffer, &config.local),
     )
     .await
     {
@@ -72,7 +72,7 @@ pub async fn run_tcp_client(config: TcpTestConfig) -> Result<TestReport> {
     // Identity handshake on a fresh connection. Best-effort — older
     // servers / partial deployments simply return None and we record
     // an empty `RemoteView`.
-    let hello = client_hello(&server_addr, &PeerIdentity::local()).await;
+    let hello = client_hello(&server_addr, &PeerIdentity::local(), &config.local).await;
 
     let start_time = Utc::now();
 
@@ -152,7 +152,7 @@ async fn measure_tcp_latency(config: &TcpTestConfig) -> Result<Option<LatencyRes
     let start = Instant::now();
     let (stats_collector, tx) = LatencyStatsCollector::new(progress_bar.clone(), start, duration);
 
-    let mut stream = match connect_tcp(&addr, config.socket_buffer).await {
+    let mut stream = match connect_tcp(&addr, config.socket_buffer, &config.local).await {
         Ok(s) => s,
         Err(e) => {
             return Err(eyre::eyre!(
@@ -255,6 +255,7 @@ struct Transfer {
     duration: Duration,
     warmup: Duration,
     socket_buffer: Option<usize>,
+    local: LocalBind,
 }
 
 impl Transfer {
@@ -266,6 +267,7 @@ impl Transfer {
             duration: config.duration,
             warmup: config.warmup,
             socket_buffer: config.socket_buffer,
+            local: config.local.clone(),
         }
     }
 
@@ -362,7 +364,7 @@ impl Transfer {
 
     /// Connect and send `command`.
     async fn open(&self, command: &[u8]) -> std::io::Result<TcpStream> {
-        let mut stream = connect_tcp(&self.addr, self.socket_buffer).await?;
+        let mut stream = connect_tcp(&self.addr, self.socket_buffer, &self.local).await?;
         if let Err(e) = stream.set_nodelay(true) {
             tracing::debug!("TCP set_nodelay failed: {e}");
         }
@@ -487,7 +489,7 @@ impl Transfer {
         let mut timelines = Vec::with_capacity(sessions.len());
         for (began, session) in sessions {
             let fetch = async {
-                let mut stream = connect_tcp(&self.addr, self.socket_buffer).await?;
+                let mut stream = connect_tcp(&self.addr, self.socket_buffer, &self.local).await?;
                 let (mut read_half, mut write_half) = stream.split();
                 client_report_io(&mut read_half, &mut write_half, &session).await
             };

@@ -30,7 +30,6 @@ humansize = "2.1"
 reqwest = { version = "0.12.22", default-features = false, features = [
     "rustls-tls",
     "http2",
-    "http3",
     "stream",
     "charset",
     "system-proxy",
@@ -66,7 +65,7 @@ clap_complete = "4.6.5"
 clap_mangen = "0.3.0"
 # Raw socket tuning (SO_SNDBUF/SO_RCVBUF) for the UDP blaster. Safe API; the
 # version is already in the tree transitively via quinn/tokio.
-socket2 = "0.5"
+socket2 = { version = "0.5", features = ["all"] }
 # GSO/GRO batched UDP I/O for the blaster — the same kernel offload `quinn`
 # uses. Safe API; pulled in transitively by quinn already. The `tracing`
 # feature routes its internal logs through our subscriber.
