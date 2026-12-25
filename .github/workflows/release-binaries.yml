@@ -63,6 +63,12 @@ jobs:
       - name: Install NASM (Windows)
         if: runner.os == 'Windows'
         uses: ilammy/setup-nasm@v1
+      # The upload action runs in Git Bash, whose coreutils `link` would be
+      # picked over MSVC's linker of the same name.
+      - name: Unshadow the MSVC linker (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: rm /usr/bin/link.exe
       - name: Install the musl toolchain
         if: endsWith(matrix.target, '-musl')
         run: sudo apt-get update -q && sudo apt-get install -qy musl-tools
@@ -71,6 +77,9 @@ jobs:
         with:
           bin: speed-cli
           target: ${{ matrix.target }}
+          # Every build is native; the default for musl is `cross`, which has no
+          # ARM host support.
+          build-tool: cargo
           tar: unix
           zip: windows
           checksum: sha256
