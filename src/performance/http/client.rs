@@ -427,7 +427,13 @@ impl Transfer {
                 });
             match outcome {
                 Ok(series) => {
-                    recorder.arrived(request_start, &series);
+                    // The reply follows the last byte directly, which dates
+                    // the timeline far better than the request does: that
+                    // may have queued behind megabytes of other streams.
+                    let began = Instant::now()
+                        .checked_sub(Duration::from_micros(series.end_us))
+                        .unwrap_or(request_start);
+                    recorder.arrived(began.max(request_start), &series);
                     completed += u64::from(self.in_window(start));
                 }
                 Err(e) => {
