@@ -37,20 +37,20 @@ impl Spread {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Outcome {
+pub enum VerdictOutcome {
     Pass,
     /// The runs straddle the threshold: noise is as big as the question.
     Inconclusive,
     Fail,
 }
 
-impl Outcome {
+impl VerdictOutcome {
     /// Process exit code. 1 is left for "the test could not run".
     pub fn exit_code(self) -> u8 {
         match self {
-            Outcome::Pass => 0,
-            Outcome::Fail => 2,
-            Outcome::Inconclusive => 3,
+            VerdictOutcome::Pass => 0,
+            VerdictOutcome::Fail => 2,
+            VerdictOutcome::Inconclusive => 3,
         }
     }
 }
@@ -62,7 +62,7 @@ pub struct Verdict {
     pub spread: Spread,
     pub expected: f64,
     pub threshold: f64,
-    pub outcome: Outcome,
+    pub outcome: VerdictOutcome,
 }
 
 impl Verdict {
@@ -71,11 +71,11 @@ impl Verdict {
     pub fn judge(direction: &'static str, spread: Spread, expected: f64, tolerance: f64) -> Self {
         let threshold = expected * (1.0 - tolerance / 100.0);
         let outcome = if spread.q1 >= threshold {
-            Outcome::Pass
+            VerdictOutcome::Pass
         } else if spread.q3 < threshold {
-            Outcome::Fail
+            VerdictOutcome::Fail
         } else {
-            Outcome::Inconclusive
+            VerdictOutcome::Inconclusive
         };
         Self {
             direction,
@@ -90,9 +90,9 @@ impl Verdict {
 impl fmt::Display for Verdict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let outcome = match self.outcome {
-            Outcome::Pass => "PASS".green(),
-            Outcome::Fail => "FAIL".red(),
-            Outcome::Inconclusive => "INCONCLUSIVE".yellow(),
+            VerdictOutcome::Pass => "PASS".green(),
+            VerdictOutcome::Fail => "FAIL".red(),
+            VerdictOutcome::Inconclusive => "INCONCLUSIVE".yellow(),
         };
         write!(
             f,
@@ -104,7 +104,7 @@ impl fmt::Display for Verdict {
             self.expected,
             self.threshold,
         )?;
-        if self.outcome == Outcome::Inconclusive {
+        if self.outcome == VerdictOutcome::Inconclusive {
             write!(
                 f,
                 "; runs landed on both sides, so repeat more or run longer"
@@ -118,7 +118,7 @@ impl fmt::Display for Verdict {
 mod tests {
     use super::*;
 
-    fn outcome(values: &[f64]) -> Outcome {
+    fn outcome(values: &[f64]) -> VerdictOutcome {
         // Threshold: 90.
         Verdict::judge("Download", Spread::of(values).unwrap(), 100.0, 10.0).outcome
     }
@@ -133,16 +133,28 @@ mod tests {
 
     #[test]
     fn judges_the_bulk_of_the_runs_not_the_outliers() {
-        assert_eq!(outcome(&[95.0]), Outcome::Pass);
-        assert_eq!(outcome(&[80.0]), Outcome::Fail);
+        assert_eq!(outcome(&[95.0]), VerdictOutcome::Pass);
+        assert_eq!(outcome(&[80.0]), VerdictOutcome::Fail);
         // One bad run out of five is noise in either direction.
-        assert_eq!(outcome(&[95.0, 94.0, 20.0, 96.0, 95.0]), Outcome::Pass);
-        assert_eq!(outcome(&[60.0, 61.0, 95.0, 59.0, 62.0]), Outcome::Fail);
-        assert_eq!(outcome(&[95.0, 80.0, 94.0, 81.0]), Outcome::Inconclusive);
+        assert_eq!(
+            outcome(&[95.0, 94.0, 20.0, 96.0, 95.0]),
+            VerdictOutcome::Pass
+        );
+        assert_eq!(
+            outcome(&[60.0, 61.0, 95.0, 59.0, 62.0]),
+            VerdictOutcome::Fail
+        );
+        assert_eq!(
+            outcome(&[95.0, 80.0, 94.0, 81.0]),
+            VerdictOutcome::Inconclusive
+        );
     }
 
     #[test]
     fn worst_outcome_sorts_last() {
-        assert!(Outcome::Pass < Outcome::Inconclusive && Outcome::Inconclusive < Outcome::Fail);
+        assert!(
+            VerdictOutcome::Pass < VerdictOutcome::Inconclusive
+                && VerdictOutcome::Inconclusive < VerdictOutcome::Fail
+        );
     }
 }

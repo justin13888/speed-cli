@@ -12,6 +12,7 @@ mod identity;
 mod measurement;
 mod result;
 mod suite;
+mod verdict;
 
 pub use config::*;
 pub use errors::*;
@@ -19,6 +20,7 @@ pub use identity::*;
 pub use measurement::*;
 pub use result::*;
 pub use suite::*;
+pub use verdict::*;
 
 /// Current report schema version. Bump when any structural change
 /// lands. With CBOR-only export and no backwards-compatibility, an

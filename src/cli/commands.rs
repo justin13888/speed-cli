@@ -12,6 +12,43 @@ pub enum AccountingArg {
     Wire,
 }
 
+/// What result the user expects, and how hard to look.
+#[derive(Debug, Clone, clap::Args)]
+pub struct ExpectArgs {
+    /// Expected download (server to client) goodput in Mbps. The command
+    /// then exits with 0 if the link delivers it, 2 if not, 3 if the runs
+    /// are too noisy to tell, and 1 if the test couldn't run.
+    #[arg(long, value_name = "MBPS", value_parser = positive)]
+    pub expect_down: Option<f64>,
+
+    /// Expected upload (client to server) goodput in Mbps.
+    #[arg(long, value_name = "MBPS", value_parser = positive)]
+    pub expect_up: Option<f64>,
+
+    /// How far below the expectation still passes, in percent.
+    #[arg(long, value_name = "PERCENT", default_value_t = 10.0, value_parser = percent)]
+    pub tolerance: f64,
+
+    /// Run the test this many times and report the median and spread.
+    /// Exports get a `-runN` suffix.
+    #[arg(long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=1000))]
+    pub repeat: u16,
+}
+
+fn positive(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(v) if v.is_finite() && v > 0.0 => Ok(v),
+        _ => Err("must be a positive number".into()),
+    }
+}
+
+fn percent(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(v) if (0.0..100.0).contains(&v) => Ok(v),
+        _ => Err("must be at least 0 and below 100".into()),
+    }
+}
+
 /// Where client traffic leaves this machine.
 #[derive(Debug, Clone, clap::Args)]
 pub struct LocalArgs {
@@ -53,6 +90,9 @@ pub enum Commands {
     Client {
         #[command(flatten)]
         local: LocalArgs,
+
+        #[command(flatten)]
+        expect: ExpectArgs,
 
         /// Server hostname or IP address (e.g., 192.168.1.1, google.com).
         #[arg(short, long, default_value = "127.0.0.1")]
