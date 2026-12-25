@@ -45,8 +45,7 @@ pub fn server_identity_header_value() -> HeaderValue {
 fn base64_urlsafe(input: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let chunks = input.chunks_exact(3);
-    let rem = chunks.remainder();
+    let (chunks, rem) = input.as_chunks::<3>();
     for c in chunks {
         let n = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32;
         out.push(ALPHABET[((n >> 18) & 0x3f) as usize] as char);
