@@ -11,6 +11,7 @@ use eyre::{Context, Result};
 use tokio_util::sync::CancellationToken;
 
 use crate::control::manifest::ServerManifest;
+use crate::utils::allow::AllowList;
 
 /// Configuration for the control endpoint.
 pub struct ControlServerConfig {
@@ -19,6 +20,8 @@ pub struct ControlServerConfig {
     /// The manifest to publish. Built after every test listener has
     /// bound so the advertised ports are real.
     pub manifest: Arc<ServerManifest>,
+    /// Clients to accept.
+    pub allow: AllowList,
 }
 
 /// Run the control endpoint, gracefully shutting down when `cancel`
@@ -33,6 +36,10 @@ pub async fn run_control_server(
         .route("/manifest", get(manifest_handler))
         .route("/health", get(health_handler))
         .with_state(manifest);
+    let app = config
+        .allow
+        .guard(app)
+        .into_make_service_with_connect_info::<SocketAddr>();
 
     tracing::info!("Control endpoint listening on {}", config.bind_addr);
     // The control port is the one fixed, user-chosen port; SO_REUSEADDR

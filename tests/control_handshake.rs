@@ -36,6 +36,7 @@ async fn serve(manifest: ServerManifest) -> Result<(u16, CancellationToken)> {
             ControlServerConfig {
                 bind_addr: format!("127.0.0.1:{port}").parse().unwrap(),
                 manifest: Arc::new(manifest),
+                allow: Default::default(),
             },
             server_cancel,
         )

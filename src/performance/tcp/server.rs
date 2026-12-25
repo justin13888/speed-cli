@@ -16,6 +16,7 @@ use tracing::{debug, error, info, instrument, warn};
 
 use crate::performance::engine::SessionStore;
 use crate::performance::handshake::{read_session, server_report_io};
+use crate::utils::allow::AllowList;
 use crate::utils::format::{format_bytes, format_throughput};
 
 /// A peer-initiated close — the normal way a throughput stream ends — rather
@@ -133,6 +134,7 @@ pub struct TcpServer {
     metrics: Arc<TcpServerMetrics>,
     per_ip: PerIpMap,
     sessions: SessionStore,
+    allow: AllowList,
 }
 
 impl TcpServer {
@@ -146,6 +148,7 @@ impl TcpServer {
             metrics: TcpServerMetrics::new(),
             per_ip: Arc::new(Mutex::new(HashMap::new())),
             sessions: SessionStore::default(),
+            allow: AllowList::default(),
         }
     }
 
@@ -234,6 +237,9 @@ impl TcpServer {
                 accept_result = listener.accept() => {
                     match accept_result {
                         Ok((socket, peer_addr)) => {
+                            if !self.allow.permits(peer_addr.ip()) {
+                                continue;
+                            }
                             // Check the per-IP cap first so a single noisy
                             // peer can't burn all of `max_connections`.
                             let Some(ip_guard) = self.try_admit_ip(peer_addr.ip()) else {
@@ -334,8 +340,14 @@ pub async fn run_tcp_server(
 
 /// Like [`run_tcp_server`] but drives a listener that is already bound
 /// (the ephemeral-port startup path).
-pub async fn run_tcp_server_on(listener: TcpListener, cancel: CancellationToken) -> Result<()> {
-    let server = Arc::new(TcpServerBuilder::new().build());
+pub async fn run_tcp_server_on(
+    listener: TcpListener,
+    allow: AllowList,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let mut server = TcpServerBuilder::new().build();
+    server.allow = allow;
+    let server = Arc::new(server);
     let server_for_shutdown = server.clone();
     let shutdown_task = tokio::spawn(async move {
         cancel.cancelled().await;

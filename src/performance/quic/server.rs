@@ -16,6 +16,7 @@ use crate::performance::engine::{Arrivals, SessionStore};
 use crate::performance::handshake::{read_session, server_hello_io, server_report_io};
 use crate::performance::http::payload::chunk_of;
 use crate::performance::quic::{QUIC_RAW_ALPN, quic_endpoint, quic_transport_config};
+use crate::utils::allow::AllowList;
 use crate::utils::tls::TlsMaterial;
 
 /// Configuration for the raw-QUIC server.
@@ -28,6 +29,8 @@ pub struct QuicServerConfig {
     /// listener per algorithm; clients choose by dialing the matching
     /// advertised port.
     pub congestion: CongestionAlgorithm,
+    /// Clients to accept.
+    pub allow: AllowList,
 }
 
 /// Bind a QUIC endpoint for the raw-QUIC test on `addr` (port `0` =>
@@ -68,6 +71,10 @@ pub async fn run_quic_server(
             }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
+                if !cfg.allow.permits(incoming.remote_address().ip()) {
+                    incoming.refuse();
+                    continue;
+                }
                 let cfg = cfg.clone();
                 let cancel = cancel.clone();
                 let sessions = sessions.clone();

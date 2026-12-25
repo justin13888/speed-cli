@@ -15,6 +15,7 @@ use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use serde::Deserialize;
+use std::net::SocketAddr;
 use std::sync::Once;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -105,6 +106,7 @@ pub fn decode_base64_urlsafe(s: &str) -> Option<Vec<u8>> {
 }
 
 use crate::performance::engine::ArrivalSeries;
+use crate::utils::allow::AllowList;
 
 use crate::constants::{
     DEFAULT_CHUNK_SIZE, HTTP2_CONNECTION_WINDOW, HTTP2_MAX_FRAME_SIZE, HTTP2_MAX_SEND_BUF,
@@ -125,6 +127,8 @@ pub struct HttpServerConfig {
     pub enable_cors: bool,
     /// Max upload size in bytes
     pub max_upload_size: usize,
+    /// Clients to accept.
+    pub allow: AllowList,
 }
 
 /// Which cleartext HTTP protocol a listener speaks. Each protocol gets
@@ -156,8 +160,9 @@ async fn run_cleartext(
     loop {
         tokio::select! {
             accept = listener.accept() => {
-                let (stream, _peer) = match accept {
-                    Ok(pair) => pair,
+                let stream = match accept {
+                    Ok((_, peer)) if !config.allow.permits(peer.ip()) => continue,
+                    Ok((stream, _)) => stream,
                     Err(e) => {
                         tracing::error!("{proto:?} accept error: {e}");
                         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -243,14 +248,15 @@ pub async fn run_h2c_server(
 pub async fn run_https_server(
     listener: std::net::TcpListener,
     tls_config: RustlsConfig,
-    enable_cors: bool,
-    max_upload_size: usize,
+    config: HttpServerConfig,
     cancel: CancellationToken,
 ) -> Result<()> {
     // Ensure crypto provider is initialized before using TLS
     ensure_crypto_provider();
 
-    let app = create_router(enable_cors, max_upload_size);
+    let app = config
+        .allow
+        .guard(create_router(config.enable_cors, config.max_upload_size));
 
     listener
         .set_nonblocking(true)
@@ -278,7 +284,10 @@ pub async fn run_https_server(
         // Raise the per-connection send buffer off hyper's 400 KB default;
         // all multiplexed streams share it. Matches the h2c path.
         .max_send_buf_size(HTTP2_MAX_SEND_BUF);
-    let result = server.handle(handle).serve(app.into_make_service()).await;
+    let result = server
+        .handle(handle)
+        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+        .await;
 
     shutdown_task.abort();
     result?;

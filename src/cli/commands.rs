@@ -1,6 +1,7 @@
 use std::{net::IpAddr, path::PathBuf};
 
 use crate::constants::{DEFAULT_CONTROL_PORT, DEFAULT_UDP_RATE_MBPS};
+use crate::utils::allow::IpBlock;
 use crate::utils::net::LocalBind;
 use crate::{ClientMode, CongestionAlgorithm, TestType};
 use clap::{Subcommand, ValueEnum};
@@ -147,9 +148,17 @@ pub enum Commands {
         #[arg(long = "protocol", value_enum)]
         protocols: Vec<ServerProtocol>,
 
-        /// Bind to specific interface. Defaults to 0.0.0.0
+        /// Local IP address to listen on. The default, 0.0.0.0, is every
+        /// IPv4 address of this machine; use e.g. its VPN address to serve
+        /// only that network.
         #[arg(short, long, default_value = "0.0.0.0")]
         bind: IpAddr,
+
+        /// Accept only clients from this IP address or CIDR block
+        /// (repeatable), on every listener. Default: anyone who can reach
+        /// the server.
+        #[arg(long, value_name = "IP[/PREFIX]")]
+        allow: Vec<IpBlock>,
 
         /// Control / handshake endpoint port. The one port a user
         /// normally picks; everything else is auto-assigned.

@@ -1,3 +1,4 @@
+pub mod allow;
 pub mod env;
 pub mod export;
 pub mod file;

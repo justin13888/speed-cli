@@ -94,10 +94,12 @@ pub async fn perform_handshake(
         .await
         .map_err(|e| eyre!("control handshake to {url} failed: {}", root_cause(&e)))?;
 
-    if !resp.status().is_success() {
+    let status = resp.status();
+    if !status.is_success() {
+        let reason = resp.text().await.unwrap_or_default();
         return Err(eyre!(
-            "control handshake to {url} returned HTTP {}",
-            resp.status()
+            "control handshake to {url} returned HTTP {status}: {}",
+            reason.trim()
         ));
     }
 

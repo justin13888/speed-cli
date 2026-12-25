@@ -69,10 +69,17 @@ pub async fn run_tcp_client(config: TcpTestConfig) -> Result<TestReport> {
     // endpoint, so its wall-clock time is the TCP handshake time.
     let tcp_handshake_us = connect_start.elapsed().as_micros() as u64;
 
-    // Identity handshake on a fresh connection. Best-effort — older
-    // servers / partial deployments simply return None and we record
-    // an empty `RemoteView`.
-    let hello = client_hello(&server_addr, &PeerIdentity::local(), &config.local).await;
+    // Identity handshake on a fresh connection. Also proves the server serves
+    // us, not merely accepts and drops the connection, which would otherwise
+    // read as a link with zero throughput.
+    let hello = client_hello(&server_addr, &PeerIdentity::local(), &config.local)
+        .await
+        .ok_or_else(|| {
+            eyre::eyre!(
+                "{server_addr} accepted the connection but didn't answer; \
+                 check the server's --allow list"
+            )
+        })?;
 
     let start_time = Utc::now();
 
@@ -127,10 +134,8 @@ pub async fn run_tcp_client(config: TcpTestConfig) -> Result<TestReport> {
     let mut report: TestReport = (start_time, config, result).into();
     report.peers.client.local_addr = preflight_local;
     report.peers.client.remote_addr = preflight_peer;
-    if let Some(h) = hello {
-        report.peers.server.identity = Some(h.server_identity);
-        report.peers.server.observed_client_addr = Some(h.observed_client_addr);
-    }
+    report.peers.server.identity = Some(hello.server_identity);
+    report.peers.server.observed_client_addr = Some(hello.observed_client_addr);
     Ok(report)
 }
 

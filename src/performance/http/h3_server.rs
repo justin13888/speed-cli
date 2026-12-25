@@ -20,6 +20,7 @@ use crate::performance::engine::ArrivalSeries;
 use crate::performance::http::payload;
 use crate::performance::http::server::{SERVER_ID_HEADER, server_identity_header_value};
 use crate::performance::quic::{quic_endpoint, quic_transport_config};
+use crate::utils::allow::AllowList;
 use crate::utils::tls::TlsMaterial;
 
 /// Configuration for the HTTP/3 server.
@@ -32,6 +33,8 @@ pub struct Http3ServerConfig {
     /// listener per algorithm; clients choose by dialing the matching
     /// advertised port.
     pub congestion: CongestionAlgorithm,
+    /// Clients to accept.
+    pub allow: AllowList,
 }
 
 /// Bind a QUIC endpoint for HTTP/3 on `addr` (port `0` => OS-assigned).
@@ -71,6 +74,10 @@ pub async fn run_h3_server(
             }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
+                if !cfg.allow.permits(incoming.remote_address().ip()) {
+                    incoming.refuse();
+                    continue;
+                }
                 let cfg = cfg.clone();
                 tokio::spawn(async move {
                     if let Err(e) = handle_connection(incoming, cfg).await {

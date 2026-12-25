@@ -28,6 +28,7 @@ use super::protocol::{
 use crate::constants::MAX_UDP_PAYLOAD_SIZE;
 use crate::performance::engine::ArrivalSeries;
 use crate::report::PeerIdentity;
+use crate::utils::allow::AllowList;
 
 /// Hard ceiling on per-source sessions. Beyond this we evict the
 /// least-recently-active session.
@@ -78,6 +79,7 @@ pub struct BlasterServer {
     sessions: Arc<Mutex<HashMap<SocketAddr, Session>>>,
     /// Keys the START tokens. Random per process.
     token_key: RandomState,
+    allow: AllowList,
 }
 
 impl BlasterServer {
@@ -92,7 +94,13 @@ impl BlasterServer {
             socket: Arc::new(socket),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             token_key: RandomState::new(),
+            allow: AllowList::default(),
         })
+    }
+
+    pub fn with_allow(mut self, allow: AllowList) -> Self {
+        self.allow = allow;
+        self
     }
 
     /// The address this server's UDP socket is bound to. Useful when
@@ -140,6 +148,7 @@ impl BlasterServer {
                 }
                 recv = self.socket.recv_from(&mut buf) => {
                     match recv {
+                        Ok((_, peer)) if !self.allow.permits(peer.ip()) => {}
                         Ok((n, peer)) => {
                             let data = &buf[..n];
                             self.handle_packet(peer, data).await;

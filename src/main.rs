@@ -4,7 +4,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, trace};
+use tracing::{error, info, trace, warn};
 
 use clap::Parser;
 use speed_cli::ClientMode;
@@ -25,6 +25,7 @@ use speed_cli::report::{
     DEFAULT_TCP_READ_BUFFER, HttpTestConfig, QuicTestConfig, TcpTestConfig, TestReport,
     UdpTestConfig,
 };
+use speed_cli::utils::allow::{AllowList, is_private};
 use speed_cli::utils::export::{export_extension_supported, export_report, export_report_html};
 use speed_cli::utils::file::can_write;
 use speed_cli::utils::import::{LoadedReport, import_any_report_cbor};
@@ -234,6 +235,7 @@ async fn main() -> Result<()> {
             all,
             protocols,
             bind,
+            allow,
             control_port,
             tcp_port,
             udp_port,
@@ -272,6 +274,14 @@ async fn main() -> Result<()> {
 
             println!("{}", "Starting server mode...".blue().bold());
 
+            let allow = AllowList::from(allow);
+            if allow.is_empty() && !is_private(bind) {
+                warn!(
+                    "anyone who can reach {bind} can run speed tests against this machine; \
+                     restrict it with --allow <client IP>, or listen on a private address with --bind"
+                );
+            }
+
             // Resolve TLS material once; shared by HTTPS, HTTP/3, raw QUIC.
             let tls = match (cert, key) {
                 (Some(cert), Some(key)) => {
@@ -300,6 +310,7 @@ async fn main() -> Result<()> {
                 buffer_size: DEFAULT_TCP_READ_BUFFER,
                 tls,
                 socket_buffer,
+                allow: allow.clone(),
             };
 
             // Surface OS-level tuning hints once at startup; they also
@@ -357,6 +368,7 @@ async fn main() -> Result<()> {
                     ControlServerConfig {
                         bind_addr: control_addr,
                         manifest,
+                        allow,
                     },
                     cancel.clone(),
                 )),
