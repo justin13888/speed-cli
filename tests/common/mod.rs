@@ -19,18 +19,12 @@ pub fn make_sample_report() -> TestReport {
         .map(|i| Sample::success(i * 10_000, 10_000, 1024, false))
         .collect();
     let stream_start = samples.first().map(|s| s.t_start_us).unwrap_or(0);
-    let throughput = ThroughputResult {
-        streams: vec![StreamSamples {
-            stream_id: 0,
-            start_offset_us: stream_start,
-            samples,
-        }],
-        total_duration_us: 1_000_000,
-        timestamp: Utc::now(),
-        udp_stats: None,
-        udp_series: Vec::new(),
-        udp_series_window_us: 0,
-    };
+    let streams = vec![StreamSamples {
+        stream_id: 0,
+        start_offset_us: stream_start,
+        samples,
+    }];
+    let throughput = ThroughputResult::new(streams, Duration::ZERO, Duration::from_secs(1));
     net.download.insert(1024, throughput.clone());
     net.upload.insert(1024, throughput);
 

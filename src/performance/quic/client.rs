@@ -22,7 +22,7 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 
 use crate::performance::engine::{
     LatencyStatsCollector, ProgressBarType, ThroughputStatsCollector, create_progress_bar,
-    measurement_duration_us, offset_us, sample_is_warmup,
+    offset_us, sample_is_warmup,
 };
 use crate::performance::handshake::client_hello_io;
 use crate::performance::quic::{QUIC_RAW_ALPN, quic_transport_config};
@@ -314,7 +314,7 @@ async fn run_download(conn: &Connection, config: &QuicTestConfig) -> Result<Thro
     let _ = collector
         .finish(pb, "raw-QUIC download complete".to_string())
         .await;
-    Ok(into_result(results, start, warmup))
+    Ok(into_result(results, warmup, duration))
 }
 
 async fn run_upload(
@@ -406,7 +406,7 @@ async fn run_upload(
     let _ = collector
         .finish(pb, "raw-QUIC upload complete".to_string())
         .await;
-    Ok(into_result(results, start, warmup))
+    Ok(into_result(results, warmup, duration))
 }
 
 async fn run_full_duplex(
@@ -455,11 +455,12 @@ async fn run_full_duplex(
                 while start.elapsed() < duration {
                     let op = Instant::now();
                     let t = offset_us(start, op);
-                    let w = start.elapsed() < warmup;
                     match recv.read(&mut buf).await {
                         Ok(Some(n)) => {
-                            let s =
-                                Sample::success(t, op.elapsed().as_micros() as u64, n as u64, w);
+                            let s = {
+                                let us = op.elapsed().as_micros() as u64;
+                                Sample::success(t, us, n as u64, sample_is_warmup(t + us, warmup))
+                            };
                             dl.push(s.clone());
                             let _ = dl_tx.send(s);
                         }
@@ -471,15 +472,11 @@ async fn run_full_duplex(
                 while start.elapsed() < duration {
                     let op = Instant::now();
                     let t = offset_us(start, op);
-                    let w = start.elapsed() < warmup;
                     match send.write_all(&payload).await {
                         Ok(()) => {
-                            let s = Sample::success(
-                                t,
-                                op.elapsed().as_micros() as u64,
-                                payload.len() as u64,
-                                w,
-                            );
+                            let us = op.elapsed().as_micros() as u64;
+                            let w = sample_is_warmup(t + us, warmup);
+                            let s = Sample::success(t, us, payload.len() as u64, w);
                             ul.push(s.clone());
                             let _ = ul_tx.send(s);
                         }
@@ -518,26 +515,9 @@ async fn run_full_duplex(
             samples: ul,
         });
     }
-    let end = Instant::now();
-    let dur_us = measurement_duration_us(start, end, warmup);
-    let ts = chrono::Utc::now();
     Ok((
-        ThroughputResult {
-            streams: dl_streams,
-            total_duration_us: dur_us,
-            timestamp: ts,
-            udp_stats: None,
-            udp_series: Vec::new(),
-            udp_series_window_us: 0,
-        },
-        ThroughputResult {
-            streams: ul_streams,
-            total_duration_us: dur_us,
-            timestamp: ts,
-            udp_stats: None,
-            udp_series: Vec::new(),
-            udp_series_window_us: 0,
-        },
+        ThroughputResult::new(dl_streams, warmup, duration),
+        ThroughputResult::new(ul_streams, warmup, duration),
     ))
 }
 
@@ -606,8 +586,8 @@ async fn measure_latency(
 /// Fold joined per-stream sample vectors into a [`ThroughputResult`].
 fn into_result(
     results: Vec<std::result::Result<Vec<Sample>, tokio::task::JoinError>>,
-    start: Instant,
     warmup: Duration,
+    duration: Duration,
 ) -> ThroughputResult {
     let mut streams = Vec::with_capacity(results.len());
     for (idx, joined) in results.into_iter().enumerate() {
@@ -618,12 +598,5 @@ fn into_result(
             samples,
         });
     }
-    ThroughputResult {
-        streams,
-        total_duration_us: measurement_duration_us(start, Instant::now(), warmup),
-        timestamp: chrono::Utc::now(),
-        udp_stats: None,
-        udp_series: Vec::new(),
-        udp_series_window_us: 0,
-    }
+    ThroughputResult::new(streams, warmup, duration)
 }

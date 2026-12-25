@@ -231,11 +231,11 @@ fn latency_extras_html(result: &LatencyResult, overlay: Option<&LatencyResult>) 
 /// Empty when no under-load series was captured.
 /// HTTP-only "requests/sec" row appended after a throughput result block.
 /// Empty for other protocols, where a sample is a read/packet, not a request.
-fn rps_html(result: &ThroughputResult, protocol: crate::report::NetworkProtocol) -> String {
-    if matches!(protocol, crate::report::NetworkProtocol::Http) {
+fn rps_html(result: &ThroughputResult) -> String {
+    if let Some(rps) = result.requests_per_second() {
         format!(
             r#"<div style="margin-top:6px;"><span style="color:#007acc;">Requests/sec:</span> {:.1}</div>"#,
-            result.requests_per_second()
+            rps
         )
     } else {
         String::new()
@@ -810,7 +810,7 @@ impl ToHtml for NetworkTestResult {
                     format_bytes_usize(*size)
                 )?;
                 result.write_html(writer)?;
-                write!(writer, "{}", rps_html(result, self.protocol))?;
+                write!(writer, "{}", rps_html(result))?;
                 write!(writer, r#"</div></div>"#)?;
             }
             write!(writer, r#"</div></div>"#)?;
@@ -834,7 +834,7 @@ impl ToHtml for NetworkTestResult {
                     format_bytes_usize(*size)
                 )?;
                 result.write_html(writer)?;
-                write!(writer, "{}", rps_html(result, self.protocol))?;
+                write!(writer, "{}", rps_html(result))?;
                 write!(writer, r#"</div></div>"#)?;
             }
             write!(writer, r#"</div></div>"#)?;
@@ -887,7 +887,7 @@ impl ToHtml for NetworkTestResult {
                         </div>"#,
                         format_bytes_usize(*size),
                         result.to_html(),
-                        rps_html(result, self.protocol)
+                        rps_html(result)
                     ))
                     .collect::<Vec<_>>()
                     .join("")
@@ -911,7 +911,7 @@ impl ToHtml for NetworkTestResult {
                         </div>"#,
                         format_bytes_usize(*size),
                         result.to_html(),
-                        rps_html(result, self.protocol)
+                        rps_html(result)
                     ))
                     .collect::<Vec<_>>()
                     .join("")

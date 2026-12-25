@@ -13,7 +13,7 @@ use crate::{
     TestType,
     performance::engine::{
         LatencyStatsCollector, ProgressBarType, ThroughputStatsCollector, create_progress_bar,
-        measurement_duration_us, offset_us, sample_is_warmup,
+        offset_us, sample_is_warmup,
     },
     performance::tcp::handshake::client_hello,
     report::{
@@ -214,27 +214,9 @@ async fn run_full_duplex_test(
         }
     }
 
-    let end_time = Instant::now();
-    let duration_us = measurement_duration_us(start_time, end_time, warmup);
-    let timestamp = chrono::Utc::now();
-
     Ok((
-        ThroughputResult {
-            streams: dl_streams,
-            total_duration_us: duration_us,
-            timestamp,
-            udp_stats: None,
-            udp_series: Vec::new(),
-            udp_series_window_us: 0,
-        },
-        ThroughputResult {
-            streams: ul_streams,
-            total_duration_us: duration_us,
-            timestamp,
-            udp_stats: None,
-            udp_series: Vec::new(),
-            udp_series_window_us: 0,
-        },
+        ThroughputResult::new(dl_streams, warmup, duration),
+        ThroughputResult::new(ul_streams, warmup, duration),
     ))
 }
 
@@ -664,16 +646,8 @@ async fn run_download_test(
         .await;
 
     let streams = collect_streams(results, "download");
-    let end_time = Instant::now();
 
-    Ok(ThroughputResult {
-        streams,
-        total_duration_us: measurement_duration_us(start_time, end_time, warmup),
-        timestamp: chrono::Utc::now(),
-        udp_stats: None,
-        udp_series: Vec::new(),
-        udp_series_window_us: 0,
-    })
+    Ok(ThroughputResult::new(streams, warmup, duration))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -816,14 +790,6 @@ async fn run_upload_test(
         .await;
 
     let streams = collect_streams(results, "upload");
-    let end_time = Instant::now();
 
-    Ok(ThroughputResult {
-        streams,
-        total_duration_us: measurement_duration_us(start_time, end_time, warmup),
-        timestamp: chrono::Utc::now(),
-        udp_stats: None,
-        udp_series: Vec::new(),
-        udp_series_window_us: 0,
-    })
+    Ok(ThroughputResult::new(streams, warmup, duration))
 }

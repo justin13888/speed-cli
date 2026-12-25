@@ -38,7 +38,7 @@ use crate::{
     TestType,
     performance::engine::{
         LatencyStatsCollector, ProgressBarType, ThroughputStatsCollector, create_progress_bar,
-        measurement_duration_us, offset_us, sample_is_warmup,
+        offset_us, sample_is_warmup,
     },
     report::{
         ConnectionError, LatencyMeasurement, LatencyResult, NetworkTestResult, PeerIdentity,
@@ -658,7 +658,6 @@ async fn run_download(
     let _ = stats_collector
         .finish(progress_bar, "Download complete".to_string())
         .await;
-    let end_time = Instant::now();
 
     let (streams, udp_stats) = collect_udp_streams(results, "download");
     if let Some(s) = &udp_stats {
@@ -672,14 +671,9 @@ async fn run_download(
         );
     }
 
-    Ok(ThroughputResult {
-        streams,
-        total_duration_us: measurement_duration_us(start_time, end_time, warmup),
-        timestamp: Utc::now(),
-        udp_stats,
-        udp_series: Vec::new(),
-        udp_series_window_us: 0,
-    })
+    let mut result = ThroughputResult::new(streams, warmup, duration);
+    result.udp_stats = udp_stats;
+    Ok(result)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -922,18 +916,12 @@ async fn run_upload(
     let _ = stats_collector
         .finish(progress_bar, "Upload complete".to_string())
         .await;
-    let end_time = Instant::now();
 
     let (streams, udp_stats) = collect_udp_streams(results, "upload");
 
-    Ok(ThroughputResult {
-        streams,
-        total_duration_us: measurement_duration_us(start_time, end_time, warmup),
-        timestamp: Utc::now(),
-        udp_stats,
-        udp_series: Vec::new(),
-        udp_series_window_us: 0,
-    })
+    let mut result = ThroughputResult::new(streams, warmup, duration);
+    result.udp_stats = udp_stats;
+    Ok(result)
 }
 
 // Bytes import is used implicitly through the protocol module but the

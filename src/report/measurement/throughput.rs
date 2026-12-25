@@ -70,6 +70,18 @@ impl Sample {
         Duration::from_micros(self.duration_us)
     }
 
+    /// The part of this sample's bytes that falls inside
+    /// `[start_us, end_us)`, assuming a constant rate over the sample.
+    pub fn bytes_in_window(&self, start_us: u64, end_us: u64) -> f64 {
+        if !self.is_success() {
+            return 0.0;
+        }
+        let duration_us = self.duration_us.max(1);
+        let from = self.t_start_us.max(start_us);
+        let to = self.t_start_us.saturating_add(duration_us).min(end_us);
+        self.bytes as f64 * (to.saturating_sub(from) as f64 / duration_us as f64)
+    }
+
     /// Throughput of this single sample in bits per second. Returns 0.0
     /// for failures or zero-duration samples.
     pub fn throughput_bps(&self) -> f64 {

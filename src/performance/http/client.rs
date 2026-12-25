@@ -2,7 +2,6 @@ use chrono::Utc;
 use colored::Colorize as _;
 use eyre::{Context, Result};
 use futures::stream::StreamExt;
-use humansize::ToF64;
 
 use rand::{prelude::*, rng};
 use reqwest::{Client, ClientBuilder};
@@ -18,8 +17,8 @@ use crate::{
     CongestionAlgorithm, TestType,
     constants::{HTTP2_CONNECTION_WINDOW, HTTP2_MAX_FRAME_SIZE, HTTP2_STREAM_WINDOW},
     performance::engine::{
-        LatencyStatsCollector, ProgressBarType, ThroughputStatsCollector, create_progress_bar,
-        measurement_duration_us, offset_us, sample_is_warmup,
+        LatencyStatsCollector, ProgressBarType, StreamRecorder, ThroughputStatsCollector,
+        create_progress_bar, offset_us,
     },
     performance::http::HttpVersion,
     performance::http::server::decode_base64_urlsafe,
@@ -47,33 +46,6 @@ fn parse_server_identity(resp: &reqwest::Response) -> Option<PeerIdentity> {
     let value = resp.headers().get(SERVER_ID_HEADER)?.to_str().ok()?;
     let bytes = decode_base64_urlsafe(value)?;
     ciborium::from_reader::<PeerIdentity, _>(bytes.as_slice()).ok()
-}
-
-fn collect_streams(
-    results: Vec<Result<Vec<Sample>, tokio::task::JoinError>>,
-    direction: &'static str,
-) -> Vec<StreamSamples> {
-    let mut streams = Vec::with_capacity(results.len());
-    for (idx, result) in results.into_iter().enumerate() {
-        match result {
-            Ok(task_samples) => {
-                streams.push(StreamSamples {
-                    stream_id: idx as u32,
-                    start_offset_us: task_samples.first().map(|s| s.t_start_us).unwrap_or(0),
-                    samples: task_samples,
-                });
-            }
-            Err(e) => {
-                tracing::error!("HTTP {direction} task {idx} panicked or was cancelled: {e}");
-                streams.push(StreamSamples {
-                    stream_id: idx as u32,
-                    start_offset_us: 0,
-                    samples: Vec::new(),
-                });
-            }
-        }
-    }
-    streams
 }
 
 static CRYPTO_PROVIDER_INIT: Once = Once::new();
@@ -158,6 +130,7 @@ pub async fn run_http_test(config: HttpTestConfig) -> Result<TestReport> {
         }
     }
 
+    let transfer = Transfer::new(&client, &config);
     match config.test_type {
         TestType::LatencyOnly => {
             result.latency = measure_http_latency(
@@ -170,100 +143,27 @@ pub async fn run_http_test(config: HttpTestConfig) -> Result<TestReport> {
             .await?;
         }
         TestType::Download => {
-            for payload_size in &config.payload_sizes {
-                result.download.insert(
-                    *payload_size,
-                    run_download_test(
-                        &client,
-                        &config.server_url,
-                        config.parallel_connections,
-                        *payload_size,
-                        config.chunk_size,
-                        config.duration,
-                        config.warmup,
-                        config.http_version,
-                    )
-                    .await?,
-                );
+            for &size in &config.payload_sizes {
+                result.download.insert(size, transfer.download(size).await?);
             }
         }
         TestType::Upload => {
-            for payload_size in &config.payload_sizes {
-                result.upload.insert(
-                    *payload_size,
-                    run_upload_test(
-                        &client,
-                        &config.server_url,
-                        config.parallel_connections,
-                        *payload_size,
-                        config.chunk_size,
-                        config.duration,
-                        config.warmup,
-                        config.http_version,
-                    )
-                    .await?,
-                );
+            for &size in &config.payload_sizes {
+                result.upload.insert(size, transfer.upload(size).await?);
             }
         }
         TestType::Bidirectional => {
-            for payload_size in &config.payload_sizes {
-                result.download.insert(
-                    *payload_size,
-                    run_download_test(
-                        &client,
-                        &config.server_url,
-                        config.parallel_connections,
-                        *payload_size,
-                        config.chunk_size,
-                        config.duration,
-                        config.warmup,
-                        config.http_version,
-                    )
-                    .await?,
-                );
-                result.upload.insert(
-                    *payload_size,
-                    run_upload_test(
-                        &client,
-                        &config.server_url,
-                        config.parallel_connections,
-                        *payload_size,
-                        config.chunk_size,
-                        config.duration,
-                        config.warmup,
-                        config.http_version,
-                    )
-                    .await?,
-                );
+            for &size in &config.payload_sizes {
+                result.download.insert(size, transfer.download(size).await?);
+                result.upload.insert(size, transfer.upload(size).await?);
             }
         }
         TestType::Simultaneous => {
-            for payload_size in &config.payload_sizes {
-                let (download_result, upload_result) = tokio::join!(
-                    run_download_test(
-                        &client,
-                        &config.server_url,
-                        config.parallel_connections,
-                        *payload_size,
-                        config.chunk_size,
-                        config.duration,
-                        config.warmup,
-                        config.http_version,
-                    ),
-                    run_upload_test(
-                        &client,
-                        &config.server_url,
-                        config.parallel_connections,
-                        *payload_size,
-                        config.chunk_size,
-                        config.duration,
-                        config.warmup,
-                        config.http_version,
-                    )
-                );
-
-                result.download.insert(*payload_size, download_result?);
-                result.upload.insert(*payload_size, upload_result?);
+            for &size in &config.payload_sizes {
+                let (download, upload) =
+                    tokio::join!(transfer.download(size), transfer.upload(size));
+                result.download.insert(size, download?);
+                result.upload.insert(size, upload?);
             }
         }
         TestType::FullDuplex => {
@@ -294,7 +194,6 @@ async fn create_http_client(
     ensure_crypto_provider();
 
     let mut builder = ClientBuilder::new()
-        .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
         .pool_idle_timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(100)
@@ -360,7 +259,7 @@ async fn measure_http_latency(
         let request_start = Instant::now();
         let t_start_us = offset_us(start, request_start);
         let in_warmup = start.elapsed() < warmup;
-        match apply_version(client.head(&url), version).send().await {
+        match stall_guard(apply_version(client.head(&url), version).send()).await {
             Ok(_response) => {
                 let rtt_us = request_start.elapsed().as_micros() as u64;
                 let measurement = LatencyMeasurement::success(t_start_us, rtt_us);
@@ -375,7 +274,7 @@ async fn measure_http_latency(
                     measurements.push(measurement.clone());
                     let _ = tx.send(measurement);
                 }
-                trace!("HTTP request error while measuring latency: {e}");
+                trace!("HTTP request error while measuring latency: {e:?}");
             }
         }
 
@@ -398,267 +297,266 @@ async fn measure_http_latency(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_download_test(
-    client: &Client,
-    server_url: &str,
-    parallel_connections: usize,
-    payload_size: usize,
+/// Parameters shared by the HTTP throughput runs of one test.
+#[derive(Clone)]
+struct Transfer {
+    client: Client,
+    server_url: String,
+    connections: usize,
     chunk_size: usize,
     duration: Duration,
     warmup: Duration,
     version: HttpVersion,
-) -> Result<ThroughputResult> {
-    tracing::info!(
-        "Starting download test with {} payload size and {} parallel connections...",
-        format_bytes(payload_size).yellow(),
-        parallel_connections.to_string().yellow()
-    );
-
-    let progress_bar = create_progress_bar(ProgressBarType::Download, duration);
-    let start_time = Instant::now();
-    let (stats_collector, tx) =
-        ThroughputStatsCollector::new(progress_bar.clone(), start_time, duration);
-
-    let mut tasks = Vec::new();
-
-    for i in 0..parallel_connections {
-        let client = client.clone();
-        let tx = tx.clone();
-        let server_url = server_url.to_string();
-
-        let task = tokio::spawn(async move {
-            let mut local_samples: Vec<Sample> = Vec::new();
-            while start_time.elapsed() < duration {
-                let download_start = Instant::now();
-                let t_start_us = offset_us(start_time, download_start);
-                match download_chunk(&client, &server_url, i, payload_size, chunk_size, version)
-                    .await
-                {
-                    Ok(bytes) => {
-                        let duration_us = download_start.elapsed().as_micros() as u64;
-                        let is_warmup =
-                            sample_is_warmup(t_start_us.saturating_add(duration_us), warmup);
-                        let s = Sample::success(t_start_us, duration_us, bytes, is_warmup);
-                        local_samples.push(s.clone());
-                        let _ = tx.send(s);
-                    }
-                    Err(e) => {
-                        let duration_us = download_start.elapsed().as_micros() as u64;
-                        let is_warmup =
-                            sample_is_warmup(t_start_us.saturating_add(duration_us), warmup);
-                        let s = Sample::failure(
-                            t_start_us,
-                            duration_us,
-                            ConnectionError::Unknown(e.to_string()),
-                            0,
-                            is_warmup,
-                        );
-                        local_samples.push(s.clone());
-                        let _ = tx.send(s);
-                        break;
-                    }
-                }
-            }
-
-            local_samples
-        });
-
-        tasks.push(task);
-    }
-
-    let results = futures::future::join_all(tasks).await;
-    drop(tx);
-    let _ = stats_collector
-        .finish(progress_bar, "Download complete".to_string())
-        .await;
-
-    let streams = collect_streams(results, "download");
-    let end_time = Instant::now();
-
-    Ok(ThroughputResult {
-        streams,
-        total_duration_us: measurement_duration_us(start_time, end_time, warmup),
-        timestamp: chrono::Utc::now(),
-        udp_stats: None,
-        udp_series: Vec::new(),
-        udp_series_window_us: 0,
-    })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_upload_test(
-    client: &Client,
-    server_url: &str,
-    parallel_connections: usize,
-    payload_size: usize,
-    chunk_size: usize,
-    duration: Duration,
-    warmup: Duration,
-    version: HttpVersion,
-) -> Result<ThroughputResult> {
-    tracing::info!(
-        "Starting upload test with {} payload size and {} parallel connections...",
-        format_bytes(payload_size).yellow(),
-        parallel_connections.to_string().yellow()
-    );
+/// One task's samples plus how many requests it completed inside the
+/// measurement window.
+type HttpStreamOutput = (Vec<Sample>, u64);
 
-    let progress_bar = create_progress_bar(ProgressBarType::Upload, duration);
-    let start_time = Instant::now();
+impl Transfer {
+    fn new(client: &Client, config: &HttpTestConfig) -> Self {
+        Self {
+            client: client.clone(),
+            server_url: config.server_url.clone(),
+            connections: config.parallel_connections,
+            chunk_size: config.chunk_size,
+            duration: config.duration,
+            warmup: config.warmup,
+            version: config.http_version,
+        }
+    }
 
-    // Build the upload payload once as an immutable Bytes. Cloning Bytes is a
-    // cheap refcount bump, so every parallel task and every request shares this
-    // one buffer instead of copying chunk_size bytes per request.
-    let chunk = {
-        let mut data = vec![0u8; chunk_size];
+    async fn download(&self, payload_size: usize) -> Result<ThroughputResult> {
+        self.run(ProgressBarType::Download, payload_size, |t, start, rec| {
+            t.download_stream(payload_size, start, rec)
+        })
+        .await
+    }
+
+    async fn upload(&self, payload_size: usize) -> Result<ThroughputResult> {
+        // One immutable random chunk, shared by every request of every task:
+        // cloning `Bytes` only bumps a refcount.
+        let mut data = vec![0u8; self.chunk_size.clamp(1, payload_size.max(1))];
         rng().fill_bytes(&mut data);
-        debug_assert!(data.len() == chunk_size, "Chunk data size mismatch");
-        bytes::Bytes::from(data)
-    };
+        let chunk = bytes::Bytes::from(data);
+        self.run(ProgressBarType::Upload, payload_size, |t, start, rec| {
+            t.upload_stream(payload_size, chunk.clone(), start, rec)
+        })
+        .await
+    }
 
-    let (stats_collector, tx) =
-        ThroughputStatsCollector::new(progress_bar.clone(), start_time, duration);
+    /// Run one task per connection and fold their output into a result.
+    async fn run<F, Fut>(
+        &self,
+        direction: ProgressBarType,
+        payload_size: usize,
+        task: F,
+    ) -> Result<ThroughputResult>
+    where
+        F: Fn(Self, Instant, StreamRecorder) -> Fut,
+        Fut: Future<Output = HttpStreamOutput> + Send + 'static,
+    {
+        let label = match direction {
+            ProgressBarType::Upload => "upload",
+            _ => "download",
+        };
+        tracing::info!(
+            "Starting {label} test with {} payload size and {} parallel connections...",
+            format_bytes(payload_size).yellow(),
+            self.connections.to_string().yellow()
+        );
+        let progress_bar = create_progress_bar(direction, self.duration);
+        let start = Instant::now();
+        let (collector, tx) =
+            ThroughputStatsCollector::new(progress_bar.clone(), start, self.duration);
 
-    let mut tasks = Vec::new();
+        let tasks: Vec<_> = (0..self.connections)
+            .map(|_| {
+                let recorder = StreamRecorder::new(start, self.warmup, tx.clone());
+                tokio::spawn(task(self.clone(), start, recorder))
+            })
+            .collect();
+        drop(tx);
 
-    for _ in 0..parallel_connections {
-        let client = client.clone();
-        let tx = tx.clone();
-        let server_url = server_url.to_string();
-        let chunk = chunk.clone();
+        let mut streams = Vec::with_capacity(tasks.len());
+        let mut requests = 0;
+        for (idx, joined) in futures::future::join_all(tasks)
+            .await
+            .into_iter()
+            .enumerate()
+        {
+            let (samples, completed) = joined.unwrap_or_else(|e| {
+                tracing::error!("HTTP {label} task {idx} panicked or was cancelled: {e}");
+                Default::default()
+            });
+            requests += completed;
+            streams.push(StreamSamples {
+                stream_id: idx as u32,
+                start_offset_us: samples.first().map(|s| s.t_start_us).unwrap_or(0),
+                samples,
+            });
+        }
+        let _ = collector
+            .finish(progress_bar, format!("HTTP {label} complete"))
+            .await;
 
-        let task = tokio::spawn(async move {
-            let mut local_samples: Vec<Sample> = Vec::new();
-            while start_time.elapsed() < duration {
-                let upload_start = Instant::now();
-                let t_start_us = offset_us(start_time, upload_start);
-                match upload_chunk(&client, &server_url, payload_size, chunk.clone(), version).await
-                {
-                    Ok(bytes) => {
-                        let duration_us = upload_start.elapsed().as_micros() as u64;
-                        let is_warmup =
-                            sample_is_warmup(t_start_us.saturating_add(duration_us), warmup);
-                        let s = Sample::success(t_start_us, duration_us, bytes, is_warmup);
-                        local_samples.push(s.clone());
-                        let _ = tx.send(s);
-                    }
-                    Err(e) => {
-                        let duration_us = upload_start.elapsed().as_micros() as u64;
-                        let is_warmup =
-                            sample_is_warmup(t_start_us.saturating_add(duration_us), warmup);
-                        let s = Sample::failure(
-                            t_start_us,
-                            duration_us,
-                            ConnectionError::Unknown(e.to_string()),
-                            0,
-                            is_warmup,
-                        );
-                        local_samples.push(s.clone());
-                        let _ = tx.send(s);
-                    }
+        let mut result = ThroughputResult::new(streams, self.warmup, self.duration);
+        result.completed_requests = Some(requests);
+        Ok(result)
+    }
+
+    fn in_window(&self, start: Instant) -> bool {
+        (self.warmup..self.duration).contains(&start.elapsed())
+    }
+
+    /// Back-to-back GETs until the deadline, sampled as body data arrives.
+    /// The request in flight at the deadline is dropped: its bytes up to
+    /// that point are already recorded.
+    async fn download_stream(
+        self,
+        payload_size: usize,
+        start: Instant,
+        mut recorder: StreamRecorder,
+    ) -> HttpStreamOutput {
+        let deadline = tokio::time::Instant::from_std(start + self.duration);
+        let url = format!(
+            "{}/download?size={payload_size}&chunk_size={}",
+            self.server_url, self.chunk_size
+        );
+        let mut completed = 0;
+        let mut failures = 0;
+        while start.elapsed() < self.duration && failures < MAX_FAILURES {
+            let request = self.download_once(&url, &mut recorder);
+            let request_start = Instant::now();
+            match tokio::time::timeout_at(deadline, request).await {
+                Ok(Ok(())) => completed += u64::from(self.in_window(start)),
+                Ok(Err(e)) => {
+                    recorder.failed(request_start, e);
+                    failures += 1;
+                    sleep(RETRY_DELAY).await;
+                }
+                Err(_) => break,
+            }
+        }
+        (recorder.finish(), completed)
+    }
+
+    async fn download_once(
+        &self,
+        url: &str,
+        recorder: &mut StreamRecorder,
+    ) -> std::result::Result<(), ConnectionError> {
+        let mut op_start = Instant::now();
+        let request = apply_version(self.client.get(url), self.version).send();
+        let response = stall_guard(request)
+            .await?
+            .error_for_status()
+            .map_err(transfer_error)?;
+        let mut body = response.bytes_stream();
+        while let Some(chunk) = stall_guard(async { body.next().await.transpose() }).await? {
+            recorder.transferred(op_start, chunk.len() as u64);
+            op_start = Instant::now();
+        }
+        Ok(())
+    }
+
+    /// Back-to-back POSTs. Bytes count only once the server has confirmed
+    /// how many it received, so nothing sitting in a local buffer is ever
+    /// reported as delivered.
+    async fn upload_stream(
+        self,
+        payload_size: usize,
+        chunk: bytes::Bytes,
+        start: Instant,
+        mut recorder: StreamRecorder,
+    ) -> HttpStreamOutput {
+        let deadline = start + self.duration;
+        let url = format!("{}/upload", self.server_url);
+        let mut completed = 0;
+        let mut failures = 0;
+        while start.elapsed() < self.duration && failures < MAX_FAILURES {
+            let request_start = Instant::now();
+            let request = upload_once(&self, &url, payload_size, chunk.clone(), deadline);
+            // The body ends at the deadline, so what is left afterwards is
+            // only the drain of data already in flight.
+            let limit = self.duration.saturating_sub(start.elapsed()) + STALL_TIMEOUT;
+            let outcome = tokio::time::timeout(limit, request)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(ConnectionError::Timeout(
+                        "the server did not confirm the upload".into(),
+                    ))
+                });
+            match outcome {
+                Ok(bytes) => {
+                    recorder.transferred(request_start, bytes);
+                    completed += u64::from(self.in_window(start));
+                }
+                Err(e) => {
+                    recorder.failed(request_start, e);
+                    failures += 1;
+                    sleep(RETRY_DELAY).await;
                 }
             }
-
-            local_samples
-        });
-
-        tasks.push(task);
+        }
+        (recorder.finish(), completed)
     }
-
-    let results = futures::future::join_all(tasks).await;
-    drop(tx);
-    let _ = stats_collector
-        .finish(progress_bar, "Upload complete".to_string())
-        .await;
-
-    let streams = collect_streams(results, "upload");
-    let end_time = Instant::now();
-
-    Ok(ThroughputResult {
-        streams,
-        total_duration_us: measurement_duration_us(start_time, end_time, warmup),
-        timestamp: chrono::Utc::now(),
-        udp_stats: None,
-        udp_series: Vec::new(),
-        udp_series_window_us: 0,
-    })
 }
 
-async fn download_chunk(
-    client: &Client,
-    server_url: &str,
-    id: usize,
-    payload_size: usize,
-    chunk_size: usize,
-    version: HttpVersion,
-) -> Result<u64> {
-    let response = apply_version(
-        client.get(format!(
-            "{server_url}/download?size={payload_size}&chunk_size={chunk_size}&id={id}"
-        )),
-        version,
-    )
-    .send()
-    .await?;
-    let mut total_bytes = 0u64;
+/// Give up on a request that makes no progress for this long. There is
+/// deliberately no limit on a request's *total* time: a large body over a
+/// slow link is exactly what a speed test has to sit through.
+const STALL_TIMEOUT: Duration = Duration::from_secs(15);
+/// Stop hammering a server after this many failed requests on one stream.
+const MAX_FAILURES: u32 = 5;
+const RETRY_DELAY: Duration = Duration::from_millis(200);
 
-    let mut stream = response.bytes_stream();
-    while let Some(chunk_result) = stream.next().await {
-        let chunk = chunk_result?;
-        total_bytes += chunk.len() as u64;
+fn transfer_error(e: reqwest::Error) -> ConnectionError {
+    if e.is_connect() {
+        ConnectionError::ConnectionFailed(e.to_string())
+    } else {
+        ConnectionError::TransferFailed(e.to_string())
     }
-
-    debug_assert!(
-        payload_size.to_f64() * 0.9 <= total_bytes.to_f64()
-            && total_bytes.to_f64() <= payload_size.to_f64() * 1.1,
-        "Downloaded {total_bytes} bytes, expected within 10% of {payload_size} bytes"
-    );
-
-    Ok(total_bytes)
 }
 
-/// Upload `payload_size` bytes as a *single* POST whose body is a
-/// stream of `chunk_size` chunks. This is the right shape for a
-/// throughput test: we measure the rate at which the network can carry
-/// one application-level upload, not the rate at which the client can
-/// perform N back-to-back requests.
-async fn upload_chunk(
-    client: &Client,
-    server_url: &str,
+async fn stall_guard<T>(
+    op: impl Future<Output = reqwest::Result<T>>,
+) -> std::result::Result<T, ConnectionError> {
+    match tokio::time::timeout(STALL_TIMEOUT, op).await {
+        Ok(result) => result.map_err(transfer_error),
+        Err(_) => Err(ConnectionError::Timeout(format!(
+            "no progress for {STALL_TIMEOUT:?}"
+        ))),
+    }
+}
+
+/// Upload up to `payload_size` bytes as a single streamed POST, ending the
+/// body early at `deadline`. Returns the byte count the server confirmed.
+async fn upload_once(
+    transfer: &Transfer,
+    url: &str,
     payload_size: usize,
     chunk: bytes::Bytes,
-    version: HttpVersion,
-) -> Result<u64> {
-    let chunk_size = chunk.len();
-    if chunk_size == 0 || payload_size == 0 {
-        return Ok(0);
-    }
-    let num_chunks = payload_size.div_ceil(chunk_size);
-
-    let stream = futures::stream::iter((0..num_chunks).map(move |i| {
-        let bytes_already = i * chunk_size;
-        let remaining = payload_size - bytes_already;
-        let this_chunk = chunk_size.min(remaining);
-        // Both branches are zero-copy: Bytes::clone is a refcount bump and
-        // Bytes::slice is a view into the same allocation.
-        let bytes = if this_chunk == chunk_size {
-            chunk.clone()
-        } else {
-            chunk.slice(0..this_chunk)
-        };
-        Ok::<_, std::io::Error>(bytes)
-    }));
-
-    let response = apply_version(client.post(format!("{server_url}/upload")), version)
+    deadline: Instant,
+) -> std::result::Result<u64, ConnectionError> {
+    // No Content-Length: the body may stop short of `payload_size`.
+    let body = futures::stream::unfold(payload_size, move |remaining| {
+        let next = (remaining > 0 && Instant::now() < deadline).then(|| {
+            let n = remaining.min(chunk.len());
+            let bytes = Ok::<_, std::io::Error>(chunk.slice(0..n));
+            (bytes, remaining - n)
+        });
+        std::future::ready(next)
+    });
+    let response = apply_version(transfer.client.post(url), transfer.version)
         .header("Content-Type", "application/octet-stream")
-        .header("Content-Length", payload_size.to_string())
-        .body(reqwest::Body::wrap_stream(stream))
+        .body(reqwest::Body::wrap_stream(body))
         .send()
-        .await?;
-
-    if !response.status().is_success() {
-        eyre::bail!("Upload failed with status: {}", response.status());
-    }
-
-    Ok(payload_size as u64)
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(transfer_error)?;
+    let confirmed = response.text().await.map_err(transfer_error)?;
+    confirmed.trim().parse().map_err(|_| {
+        ConnectionError::TransferFailed(format!("unexpected upload response: {confirmed:?}"))
+    })
 }
