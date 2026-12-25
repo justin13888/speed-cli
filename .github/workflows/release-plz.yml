@@ -26,6 +26,9 @@ jobs:
         with:
           command: release-pr
         env:
+          # Choosing the next version means building the published one, and 1.0.0
+          # needs this for reqwest's HTTP/3. Remove once 2.0.0 is on crates.io.
+          RUSTFLAGS: --cfg reqwest_unstable
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   # When the release PR is merged, publishes the crate to crates.io via Trusted
