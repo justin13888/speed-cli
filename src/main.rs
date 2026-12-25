@@ -137,10 +137,13 @@ async fn main() -> Result<ExitCode> {
                 {
                     fs::create_dir_all(parent)?;
                 }
-                if !can_write(export)? {
+                // Reject a typo'd extension now, not after the test.
+                export_extension_supported(export)?;
+                let first = export_path(export, 1, expect.repeat);
+                if !can_write(&first)? {
                     return Err(eyre::eyre!(
                         "Export file is not writable: {}",
-                        export.display()
+                        first.display()
                     ));
                 }
             }
@@ -258,10 +261,7 @@ async fn main() -> Result<ExitCode> {
                 }
 
                 if let Some(export) = &export {
-                    let export = &match expect.repeat {
-                        1 => export.clone(),
-                        _ => run_path(export, run),
-                    };
+                    let export = &export_path(export, run, expect.repeat);
                     with_progress_counter("Exporting test results", export_report(&report, export))
                         .await
                         .wrap_err_with(|| format!("exporting results to {}", export.display()))?;
@@ -726,8 +726,12 @@ fn goodput_mbps(report: &TestReport) -> [Option<f64>; 2] {
     })
 }
 
-/// `report.cbor` -> `report-run2.cbor`
-fn run_path(path: &Path, run: u16) -> PathBuf {
+/// Where to export run number `run`: `report.cbor` itself for a single run,
+/// `report-run2.cbor` for one of several.
+fn export_path(path: &Path, run: u16, repeat: u16) -> PathBuf {
+    if repeat == 1 {
+        return path.to_path_buf();
+    }
     let mut name = path.file_stem().unwrap_or_default().to_os_string();
     name.push(format!("-run{run}"));
     if let Some(extension) = path.extension() {
@@ -829,10 +833,11 @@ mod tests {
 
     #[test]
     fn run_exports_keep_their_extension() {
+        assert_eq!(export_path(Path::new("b.html"), 1, 1), Path::new("b.html"));
         assert_eq!(
-            run_path(Path::new("a/b.html"), 2),
+            export_path(Path::new("a/b.html"), 2, 3),
             Path::new("a/b-run2.html")
         );
-        assert_eq!(run_path(Path::new("b"), 2), Path::new("b-run2"));
+        assert_eq!(export_path(Path::new("b"), 2, 3), Path::new("b-run2"));
     }
 }
