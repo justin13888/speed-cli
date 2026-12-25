@@ -18,6 +18,7 @@ pub mod server;
 use std::sync::Arc;
 
 use crate::CongestionAlgorithm;
+use crate::constants::{QUIC_CONNECTION_WINDOW, QUIC_STREAM_WINDOW};
 
 /// ALPN identifier for the raw-QUIC test protocol.
 pub const QUIC_RAW_ALPN: &[u8] = b"speedcli-quic-raw";
@@ -35,5 +36,9 @@ pub fn quic_transport_config(congestion: CongestionAlgorithm) -> Arc<quinn::Tran
         CongestionAlgorithm::Bbr => transport
             .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default())),
     };
+    transport
+        .stream_receive_window(QUIC_STREAM_WINDOW.into())
+        .receive_window(QUIC_CONNECTION_WINDOW.into())
+        .send_window(QUIC_CONNECTION_WINDOW.into());
     Arc::new(transport)
 }

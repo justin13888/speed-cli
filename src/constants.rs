@@ -58,3 +58,10 @@ pub const HTTP2_MAX_FRAME_SIZE: u32 = 64 * 1024; // 64 KiB
 /// each with its own kernel send buffer. Raising this to match the stream
 /// window keeps the single shared connection saturated.
 pub const HTTP2_MAX_SEND_BUF: usize = 8 * 1024 * 1024; // 8 MiB
+
+// QUIC flow control. quinn's default stream window is sized for 100 Mbps at
+// 100 ms, so on anything faster or longer the test would measure the window
+// instead of the path. These allow about 1.3 Gbps per stream at 100 ms.
+pub const QUIC_STREAM_WINDOW: u32 = 16 * 1024 * 1024; // 16 MiB
+/// Per connection, and also the cap on unacknowledged data in flight.
+pub const QUIC_CONNECTION_WINDOW: u32 = 64 * 1024 * 1024; // 64 MiB

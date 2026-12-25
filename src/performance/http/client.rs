@@ -14,7 +14,10 @@ use tracing::trace;
 
 use crate::{
     CongestionAlgorithm, TestType,
-    constants::{HTTP2_CONNECTION_WINDOW, HTTP2_MAX_FRAME_SIZE, HTTP2_STREAM_WINDOW},
+    constants::{
+        HTTP2_CONNECTION_WINDOW, HTTP2_MAX_FRAME_SIZE, HTTP2_STREAM_WINDOW, QUIC_CONNECTION_WINDOW,
+        QUIC_STREAM_WINDOW,
+    },
     performance::engine::{
         ArrivalSeries, LatencyStatsCollector, ProgressBarType, StreamOutput, StreamRecorder,
         ThroughputStatsCollector, collect_streams, create_progress_bar, offset_us, random_payload,
@@ -228,7 +231,11 @@ async fn create_http_client(
                 .http2_max_frame_size(HTTP2_MAX_FRAME_SIZE);
         }
         HttpVersion::HTTP3 => {
-            builder = builder.http3_prior_knowledge();
+            builder = builder
+                .http3_prior_knowledge()
+                .http3_stream_receive_window(QUIC_STREAM_WINDOW.into())
+                .http3_conn_receive_window(QUIC_CONNECTION_WINDOW.into())
+                .http3_send_window(QUIC_CONNECTION_WINDOW.into());
             // Client-side controller governs upload; the server's
             // BBR-configured listener (chosen by port during the
             // handshake) governs download.
