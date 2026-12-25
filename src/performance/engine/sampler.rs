@@ -2,20 +2,6 @@
 
 use std::time::{Duration, Instant};
 
-/// Effective measurement duration in microseconds: total elapsed minus the
-/// warmup window, clamped so we never report a zero or negative duration that
-/// would blow up throughput calculations.
-///
-/// NOTE: the 1ms floor masks the `warmup >= elapsed` case; CLI-level
-/// validation (and a principled minimum window) is layered on top so this
-/// clamp is only ever a last-resort guard.
-pub fn measurement_duration_us(start: Instant, end: Instant, warmup: Duration) -> u64 {
-    end.duration_since(start)
-        .saturating_sub(warmup)
-        .max(Duration::from_millis(1))
-        .as_micros() as u64
-}
-
 /// Offset of `now` from the test start in microseconds — the sample's
 /// position on the test's monotonic time axis (where 0 is the test start).
 #[inline]
@@ -26,13 +12,11 @@ pub fn offset_us(start: Instant, now: Instant) -> u64 {
 /// Classify a *completed* sample as warmup.
 ///
 /// `completed_offset_us` is the sample's completion time on the test's monotonic
-/// axis (`t_start_us + duration_us`). A sample is warmup only when it *finishes*
-/// inside the warmup window — not merely when it starts. A slow request that
-/// begins during warmup but completes well into the measurement window (e.g. a
-/// single 8 MB HTTP download that spans the whole test under full-duplex
-/// contention) carried the bulk of its bytes post-warmup and must be counted;
-/// tagging at the *start* would discard such a link-spanning request entirely
-/// and report a false zero.
+/// axis (`t_start_us + duration_us`). The tag decides which samples *count* as
+/// operations (success rates, error tallies). Byte totals do not use it: they
+/// apportion each sample across the measurement window, so an operation that
+/// spans the warmup edge contributes exactly its post-warmup share. See
+/// [`ThroughputResult::bytes_transferred`](crate::report::ThroughputResult::bytes_transferred).
 #[inline]
 pub fn sample_is_warmup(completed_offset_us: u64, warmup: Duration) -> bool {
     completed_offset_us < warmup.as_micros() as u64

@@ -22,6 +22,7 @@ use crate::report::{
     HttpTestConfig, PhaseParams, QuicTestConfig, SuiteReport, TcpTestConfig, ThroughputAccounting,
     UdpTestConfig,
 };
+use crate::utils::net::LocalBind;
 use crate::{CongestionAlgorithm, TestType};
 
 /// Shared I/O unit for the suite: the TCP/QUIC per-operation throughput
@@ -93,6 +94,8 @@ pub struct SuiteConfig {
     /// Fixed SO_RCVBUF/SO_SNDBUF for the TCP/UDP phases, in bytes.
     /// `None` = kernel autotuning for TCP, the enlarged default for UDP.
     pub socket_buffer: Option<usize>,
+    /// Source address / interface for every phase.
+    pub local: LocalBind,
 }
 
 impl SuiteConfig {
@@ -110,6 +113,7 @@ impl SuiteConfig {
             include_tls: true,
             congestion: CongestionAlgorithm::default(),
             socket_buffer: None,
+            local: LocalBind::default(),
         }
     }
 }
@@ -118,7 +122,7 @@ impl SuiteConfig {
 /// mismatch aborts the entire suite immediately (no point running
 /// phases against an incompatible server).
 pub async fn run_suite(cfg: SuiteConfig) -> Result<SuiteReport> {
-    let handshake = perform_handshake(&cfg.server, cfg.control_port).await?;
+    let handshake = perform_handshake(&cfg.server, cfg.control_port, &cfg.local).await?;
     let mut suite = SuiteReport::new(cfg.server.clone());
 
     // ── TCP ─────────────────────────────────────────────────────────
@@ -395,6 +399,7 @@ async fn run_tcp_phase(
         payload_sizes,
     )
     .with_warmup(cfg.warmup)
+    .with_local(cfg.local.clone())
     .with_accounting(cfg.accounting)
     .with_socket_buffer(cfg.socket_buffer);
     run_tcp_client(conf).await
@@ -416,6 +421,7 @@ async fn run_udp_phase(
         payload_sizes,
     )
     .with_warmup(cfg.warmup)
+    .with_local(cfg.local.clone())
     .with_accounting(cfg.accounting)
     .with_target_rate_bps(cfg.udp_target_rate_mbps.saturating_mul(1_000_000))
     .with_socket_buffer(cfg.socket_buffer);
@@ -438,6 +444,7 @@ async fn run_quic_phase(
         payload_sizes,
     )
     .with_warmup(cfg.warmup)
+    .with_local(cfg.local.clone())
     .with_accounting(cfg.accounting)
     .with_congestion(cfg.congestion);
     run_quic_client(conf).await
@@ -473,6 +480,7 @@ async fn run_http_phase(
         version,
     )
     .with_warmup(cfg.warmup)
+    .with_local(cfg.local.clone())
     .with_accounting(cfg.accounting)
     .with_congestion(if transport == TestTransport::Http3 {
         cfg.congestion

@@ -4,7 +4,7 @@
 /// (binary semver) and `REPORT_SCHEMA_VERSION` (report serialization).
 /// The client requires an exact match against the server's value and
 /// aborts before running any test otherwise.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Default port for the control / handshake endpoint — the one port a
 /// user normally picks. Every other listener binds an OS-assigned
@@ -26,7 +26,11 @@ pub const DEFAULT_TCP_PAYLOAD_SIZES: &[usize] = &[1024, 8192, 65536]; // 1KB, 8K
 /// datagram exceed 65507 B, so the send fails with EMSGSIZE and no packets
 /// reach the wire.
 pub const MAX_UDP_PAYLOAD_SIZE: usize = 65_507 - 24; // 65483
-pub const DEFAULT_UDP_PAYLOAD_SIZES: &[usize] = &[1024, 8192, MAX_UDP_PAYLOAD_SIZE]; // 1 KiB, 8 KiB, max single datagram
+/// Small enough to cross any ordinary path, tunnels included, unfragmented.
+pub const DEFAULT_UDP_PAYLOAD_SIZES: &[usize] = &[1200];
+/// UDP target rate when the user gives none. Saturating by default would mean
+/// flooding a real network with no congestion control.
+pub const DEFAULT_UDP_RATE_MBPS: u64 = 100;
 pub const DEFAULT_HTTP_PAYLOAD_SIZES: &[usize] =
     &[1024 * 1024, 10 * 1024 * 1024, 100 * 1024 * 1024]; // 1MB, 10MB, 100MB
 /// Maximum allowed upload size for HTTP requests.
@@ -54,3 +58,10 @@ pub const HTTP2_MAX_FRAME_SIZE: u32 = 64 * 1024; // 64 KiB
 /// each with its own kernel send buffer. Raising this to match the stream
 /// window keeps the single shared connection saturated.
 pub const HTTP2_MAX_SEND_BUF: usize = 8 * 1024 * 1024; // 8 MiB
+
+// QUIC flow control. quinn's default stream window is sized for 100 Mbps at
+// 100 ms, so on anything faster or longer the test would measure the window
+// instead of the path. These allow about 1.3 Gbps per stream at 100 ms.
+pub const QUIC_STREAM_WINDOW: u32 = 16 * 1024 * 1024; // 16 MiB
+/// Per connection, and also the cap on unacknowledged data in flight.
+pub const QUIC_CONNECTION_WINDOW: u32 = 64 * 1024 * 1024; // 64 MiB

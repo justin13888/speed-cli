@@ -2,274 +2,34 @@ use chrono::Utc;
 use colored::Colorize as _;
 use eyre::Result;
 
-use rand::{prelude::*, rng};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::time::sleep;
+
+use bytes::Bytes;
+use futures::future::join_all;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::{sleep, timeout, timeout_at};
 use tracing::trace;
 
 use crate::{
     TestType,
     performance::engine::{
-        LatencyStatsCollector, ProgressBarType, ThroughputStatsCollector, create_progress_bar,
-        measurement_duration_us, offset_us, sample_is_warmup,
+        ArrivalSeries, LatencyStatsCollector, ProgressBarType, SessionId, StreamOutput,
+        StreamRecorder, ThroughputStatsCollector, collect_streams, create_progress_bar, offset_us,
+        random_payload,
     },
+    performance::handshake::{REPORT_TIMEOUT, client_report_io, upload_command},
     performance::tcp::handshake::client_hello,
     report::{
         ConnectionError, ConnectionTimings, LatencyMeasurement, LatencyResult, NetworkTestResult,
-        PeerIdentity, Sample, StreamSamples, TcpTestConfig, TestReport, ThroughputResult,
+        PeerIdentity, TcpTestConfig, TestReport, ThroughputResult,
     },
     utils::format::format_bytes,
-    utils::net::connect_tcp,
+    utils::net::{LocalBind, connect_tcp, host_port},
 };
 
-/// Run a full-duplex test on `parallel_connections` TCP connections,
-/// each simultaneously reading and writing for `duration`. Returns
-/// (download_result, upload_result) where each direction's stats come
-/// from the same set of connections (so they're directly comparable -
-/// asymmetric throughput here is the actual link asymmetry under load).
-#[allow(clippy::too_many_arguments)]
-async fn run_full_duplex_test(
-    server: &str,
-    port: u16,
-    parallel_connections: usize,
-    payload_size: usize,
-    duration: Duration,
-    read_buffer_size: usize,
-    warmup: Duration,
-    socket_buffer: Option<usize>,
-) -> Result<(ThroughputResult, ThroughputResult)> {
-    tracing::info!(
-        "Starting TCP full-duplex test with {} payload size and {} parallel connections...",
-        format_bytes(payload_size).yellow(),
-        parallel_connections.to_string().yellow()
-    );
-
-    let dl_pb = create_progress_bar(ProgressBarType::Download, duration);
-    let ul_pb = create_progress_bar(ProgressBarType::Upload, duration);
-    let start_time = Instant::now();
-
-    let (dl_collector, dl_tx) = ThroughputStatsCollector::new(dl_pb.clone(), start_time, duration);
-    let (ul_collector, ul_tx) = ThroughputStatsCollector::new(ul_pb.clone(), start_time, duration);
-
-    let mut tasks: Vec<tokio::task::JoinHandle<(Vec<Sample>, Vec<Sample>)>> =
-        Vec::with_capacity(parallel_connections);
-
-    for i in 0..parallel_connections {
-        let server = server.to_string();
-        let dl_tx = dl_tx.clone();
-        let ul_tx = ul_tx.clone();
-
-        let task = tokio::spawn(async move {
-            let mut dl_local: Vec<Sample> = Vec::new();
-            let mut ul_local: Vec<Sample> = Vec::new();
-            let addr = format!("{server}:{port}");
-
-            let stream = match connect_tcp(&addr, socket_buffer).await {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!("TCP full-duplex connect error on conn {i}: {e}");
-                    return (dl_local, ul_local);
-                }
-            };
-            if let Err(e) = stream.set_nodelay(true) {
-                tracing::debug!("TCP set_nodelay failed on full-duplex conn {i}: {e}");
-            }
-            let (mut read_half, mut write_half) = stream.into_split();
-
-            // Send the F command to put the server into full-duplex mode.
-            if let Err(e) = write_half.write_all(b"F").await {
-                tracing::warn!("Failed to send F command on conn {i}: {e}");
-                return (dl_local, ul_local);
-            }
-
-            // Random upload data.
-            let upload_data = {
-                let mut data = vec![0u8; payload_size];
-                rng().fill_bytes(&mut data);
-                data
-            };
-
-            let mut read_buf = vec![0u8; read_buffer_size];
-
-            let read_fut = async {
-                while start_time.elapsed() < duration {
-                    let read_start = Instant::now();
-                    let t_start_us = offset_us(start_time, read_start);
-                    match read_half.read(&mut read_buf).await {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            let duration_us = read_start.elapsed().as_micros() as u64;
-                            let is_warmup =
-                                sample_is_warmup(t_start_us.saturating_add(duration_us), warmup);
-                            let s = Sample::success(t_start_us, duration_us, n as u64, is_warmup);
-                            dl_local.push(s.clone());
-                            let _ = dl_tx.send(s);
-                        }
-                        Err(e) => {
-                            let duration_us = read_start.elapsed().as_micros() as u64;
-                            let is_warmup =
-                                sample_is_warmup(t_start_us.saturating_add(duration_us), warmup);
-                            let s = Sample::failure(
-                                t_start_us,
-                                duration_us,
-                                ConnectionError::Unknown(e.to_string()),
-                                0,
-                                is_warmup,
-                            );
-                            dl_local.push(s.clone());
-                            let _ = dl_tx.send(s);
-                            break;
-                        }
-                    }
-                }
-            };
-
-            let write_fut = async {
-                while start_time.elapsed() < duration {
-                    let write_start = Instant::now();
-                    let t_start_us = offset_us(start_time, write_start);
-                    match write_half.write_all(&upload_data).await {
-                        Ok(()) => {
-                            let duration_us = write_start.elapsed().as_micros() as u64;
-                            let is_warmup =
-                                sample_is_warmup(t_start_us.saturating_add(duration_us), warmup);
-                            let s = Sample::success(
-                                t_start_us,
-                                duration_us,
-                                upload_data.len() as u64,
-                                is_warmup,
-                            );
-                            ul_local.push(s.clone());
-                            let _ = ul_tx.send(s);
-                        }
-                        Err(e) => {
-                            let duration_us = write_start.elapsed().as_micros() as u64;
-                            let is_warmup =
-                                sample_is_warmup(t_start_us.saturating_add(duration_us), warmup);
-                            let s = Sample::failure(
-                                t_start_us,
-                                duration_us,
-                                ConnectionError::Unknown(format!(
-                                    "TCP full-duplex write error on conn {i}: {e}"
-                                )),
-                                0,
-                                is_warmup,
-                            );
-                            ul_local.push(s.clone());
-                            let _ = ul_tx.send(s);
-                            break;
-                        }
-                    }
-                }
-            };
-
-            tokio::join!(read_fut, write_fut);
-            (dl_local, ul_local)
-        });
-
-        tasks.push(task);
-    }
-
-    let results = futures::future::join_all(tasks).await;
-    drop(dl_tx);
-    drop(ul_tx);
-    let _ = dl_collector
-        .finish(dl_pb, "Full-duplex download complete".to_string())
-        .await;
-    let _ = ul_collector
-        .finish(ul_pb, "Full-duplex upload complete".to_string())
-        .await;
-
-    let mut dl_streams: Vec<StreamSamples> = Vec::with_capacity(results.len());
-    let mut ul_streams: Vec<StreamSamples> = Vec::with_capacity(results.len());
-    for (idx, joined) in results.into_iter().enumerate() {
-        match joined {
-            Ok((dl, ul)) => {
-                dl_streams.push(StreamSamples {
-                    stream_id: idx as u32,
-                    start_offset_us: dl.first().map(|s| s.t_start_us).unwrap_or(0),
-                    samples: dl,
-                });
-                ul_streams.push(StreamSamples {
-                    stream_id: idx as u32,
-                    start_offset_us: ul.first().map(|s| s.t_start_us).unwrap_or(0),
-                    samples: ul,
-                });
-            }
-            Err(e) => {
-                tracing::error!("full-duplex task {idx} panicked or was cancelled: {e}");
-                dl_streams.push(StreamSamples {
-                    stream_id: idx as u32,
-                    start_offset_us: 0,
-                    samples: Vec::new(),
-                });
-                ul_streams.push(StreamSamples {
-                    stream_id: idx as u32,
-                    start_offset_us: 0,
-                    samples: Vec::new(),
-                });
-            }
-        }
-    }
-
-    let end_time = Instant::now();
-    let duration_us = measurement_duration_us(start_time, end_time, warmup);
-    let timestamp = chrono::Utc::now();
-
-    Ok((
-        ThroughputResult {
-            streams: dl_streams,
-            total_duration_us: duration_us,
-            timestamp,
-            udp_stats: None,
-            udp_series: Vec::new(),
-            udp_series_window_us: 0,
-        },
-        ThroughputResult {
-            streams: ul_streams,
-            total_duration_us: duration_us,
-            timestamp,
-            udp_stats: None,
-            udp_series: Vec::new(),
-            udp_series_window_us: 0,
-        },
-    ))
-}
-
-/// Take the join_all results from a multi-stream throughput test and
-/// produce per-stream samples. Logs any task that panicked rather than
-/// failing the whole test.
-fn collect_streams(
-    results: Vec<Result<Vec<Sample>, tokio::task::JoinError>>,
-    direction: &'static str,
-) -> Vec<StreamSamples> {
-    let mut streams = Vec::with_capacity(results.len());
-    for (idx, result) in results.into_iter().enumerate() {
-        match result {
-            Ok(task_samples) => {
-                streams.push(StreamSamples {
-                    stream_id: idx as u32,
-                    start_offset_us: task_samples.first().map(|s| s.t_start_us).unwrap_or(0),
-                    samples: task_samples,
-                });
-            }
-            Err(e) => {
-                tracing::error!("{direction} task {idx} panicked or was cancelled: {e}");
-                streams.push(StreamSamples {
-                    stream_id: idx as u32,
-                    start_offset_us: 0,
-                    samples: Vec::new(),
-                });
-            }
-        }
-    }
-    streams
-}
-
 pub async fn run_tcp_client(config: TcpTestConfig) -> Result<TestReport> {
-    let server_addr = format!("{}:{}", config.server, config.port);
+    let server_addr = host_port(&config.server, config.port);
 
     tracing::info!(
         "{}",
@@ -286,7 +46,7 @@ pub async fn run_tcp_client(config: TcpTestConfig) -> Result<TestReport> {
     let connect_start = Instant::now();
     let (preflight_local, preflight_peer) = match tokio::time::timeout(
         Duration::from_secs(5),
-        connect_tcp(&server_addr, config.socket_buffer),
+        connect_tcp(&server_addr, config.socket_buffer, &config.local),
     )
     .await
     {
@@ -309,10 +69,17 @@ pub async fn run_tcp_client(config: TcpTestConfig) -> Result<TestReport> {
     // endpoint, so its wall-clock time is the TCP handshake time.
     let tcp_handshake_us = connect_start.elapsed().as_micros() as u64;
 
-    // Identity handshake on a fresh connection. Best-effort — older
-    // servers / partial deployments simply return None and we record
-    // an empty `RemoteView`.
-    let hello = client_hello(&server_addr, &PeerIdentity::local()).await;
+    // Identity handshake on a fresh connection. Also proves the server serves
+    // us, not merely accepts and drops the connection, which would otherwise
+    // read as a link with zero throughput.
+    let hello = client_hello(&server_addr, &PeerIdentity::local(), &config.local)
+        .await
+        .ok_or_else(|| {
+            eyre::eyre!(
+                "{server_addr} accepted the connection but didn't answer; \
+                 check the server's --allow list"
+            )
+        })?;
 
     let start_time = Utc::now();
 
@@ -322,121 +89,39 @@ pub async fn run_tcp_client(config: TcpTestConfig) -> Result<TestReport> {
         ..Default::default()
     });
 
+    let transfer = Transfer::new(&config);
     match config.test_type {
         TestType::LatencyOnly => {
             result.latency = measure_tcp_latency(&config).await?;
         }
         TestType::Download => {
-            for payload_size in &config.payload_sizes {
-                result.download.insert(
-                    *payload_size,
-                    run_download_test(
-                        &config.server,
-                        config.port,
-                        config.parallel_connections,
-                        *payload_size,
-                        config.duration,
-                        config.read_buffer_size,
-                        config.warmup,
-                        config.socket_buffer,
-                    )
-                    .await?,
-                );
+            for &size in &config.payload_sizes {
+                result.download.insert(size, transfer.download().await);
             }
         }
         TestType::Upload => {
-            for payload_size in &config.payload_sizes {
-                result.upload.insert(
-                    *payload_size,
-                    run_upload_test(
-                        &config.server,
-                        config.port,
-                        config.parallel_connections,
-                        *payload_size,
-                        config.duration,
-                        config.warmup,
-                        config.socket_buffer,
-                    )
-                    .await?,
-                );
+            for &size in &config.payload_sizes {
+                result.upload.insert(size, transfer.upload(size).await);
             }
         }
         TestType::Bidirectional => {
-            // Run download and upload sequentially
-            for payload_size in &config.payload_sizes {
-                result.download.insert(
-                    *payload_size,
-                    run_download_test(
-                        &config.server,
-                        config.port,
-                        config.parallel_connections,
-                        *payload_size,
-                        config.duration,
-                        config.read_buffer_size,
-                        config.warmup,
-                        config.socket_buffer,
-                    )
-                    .await?,
-                );
-                result.upload.insert(
-                    *payload_size,
-                    run_upload_test(
-                        &config.server,
-                        config.port,
-                        config.parallel_connections,
-                        *payload_size,
-                        config.duration,
-                        config.warmup,
-                        config.socket_buffer,
-                    )
-                    .await?,
-                );
+            for &size in &config.payload_sizes {
+                result.download.insert(size, transfer.download().await);
+                result.upload.insert(size, transfer.upload(size).await);
             }
         }
         TestType::Simultaneous => {
-            // Run download and upload concurrently
-            for payload_size in &config.payload_sizes {
-                let (download_result, upload_result) = tokio::join!(
-                    run_download_test(
-                        &config.server,
-                        config.port,
-                        config.parallel_connections,
-                        *payload_size,
-                        config.duration,
-                        config.read_buffer_size,
-                        config.warmup,
-                        config.socket_buffer,
-                    ),
-                    run_upload_test(
-                        &config.server,
-                        config.port,
-                        config.parallel_connections,
-                        *payload_size,
-                        config.duration,
-                        config.warmup,
-                        config.socket_buffer,
-                    )
-                );
-
-                result.download.insert(*payload_size, download_result?);
-                result.upload.insert(*payload_size, upload_result?);
+            for &size in &config.payload_sizes {
+                let (download, upload) = tokio::join!(transfer.download(), transfer.upload(size));
+                result.download.insert(size, download);
+                result.upload.insert(size, upload);
             }
         }
         TestType::FullDuplex => {
-            for payload_size in &config.payload_sizes {
-                let (down, up) = run_full_duplex_test(
-                    &config.server,
-                    config.port,
-                    config.parallel_connections,
-                    *payload_size,
-                    config.duration,
-                    config.read_buffer_size,
-                    config.warmup,
-                    config.socket_buffer,
-                )
-                .await?;
-                result.download.insert(*payload_size, down);
-                result.upload.insert(*payload_size, up);
+            for &size in &config.payload_sizes {
+                let (download, upload) = transfer.full_duplex(size).await;
+                result.download.insert(size, download);
+                result.upload.insert(size, upload);
             }
         }
         TestType::LatencyUnderLoad => {
@@ -449,10 +134,8 @@ pub async fn run_tcp_client(config: TcpTestConfig) -> Result<TestReport> {
     let mut report: TestReport = (start_time, config, result).into();
     report.peers.client.local_addr = preflight_local;
     report.peers.client.remote_addr = preflight_peer;
-    if let Some(h) = hello {
-        report.peers.server.identity = Some(h.server_identity);
-        report.peers.server.observed_client_addr = Some(h.observed_client_addr);
-    }
+    report.peers.server.identity = Some(hello.server_identity);
+    report.peers.server.observed_client_addr = Some(hello.observed_client_addr);
     Ok(report)
 }
 
@@ -463,7 +146,7 @@ pub async fn run_tcp_client(config: TcpTestConfig) -> Result<TestReport> {
 /// is not what most users mean by "TCP latency". This number is
 /// directly comparable to UDP and HTTP RTT in this same tool.
 async fn measure_tcp_latency(config: &TcpTestConfig) -> Result<Option<LatencyResult>> {
-    let addr = format!("{}:{}", config.server, config.port);
+    let addr = host_port(&config.server, config.port);
     let duration = config.duration;
     let warmup = config.warmup;
     let mut measurements = Vec::new();
@@ -474,7 +157,7 @@ async fn measure_tcp_latency(config: &TcpTestConfig) -> Result<Option<LatencyRes
     let start = Instant::now();
     let (stats_collector, tx) = LatencyStatsCollector::new(progress_bar.clone(), start, duration);
 
-    let mut stream = match connect_tcp(&addr, config.socket_buffer).await {
+    let mut stream = match connect_tcp(&addr, config.socket_buffer, &config.local).await {
         Ok(s) => s,
         Err(e) => {
             return Err(eyre::eyre!(
@@ -563,267 +246,303 @@ async fn measure_tcp_latency(config: &TcpTestConfig) -> Result<Option<LatencyRes
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_download_test(
-    server: &str,
-    port: u16,
-    parallel_connections: usize,
-    payload_size: usize,
-    duration: Duration,
+/// Stop retrying a stream after this many connection failures, so a server
+/// that went away can't turn the test into a busy loop.
+const MAX_FAILURES: u32 = 5;
+const RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// Parameters shared by the throughput runs of one test.
+#[derive(Clone)]
+struct Transfer {
+    addr: String,
+    connections: usize,
     read_buffer_size: usize,
+    duration: Duration,
     warmup: Duration,
     socket_buffer: Option<usize>,
-) -> Result<ThroughputResult> {
-    tracing::info!(
-        "Starting TCP download test with {} payload size and {} parallel connections...",
-        format_bytes(payload_size).yellow(),
-        parallel_connections.to_string().yellow()
-    );
-
-    let progress_bar = create_progress_bar(ProgressBarType::Download, duration);
-    let start_time = Instant::now();
-    let (stats_collector, tx) =
-        ThroughputStatsCollector::new(progress_bar.clone(), start_time, duration);
-
-    let mut tasks = Vec::new();
-
-    for i in 0..parallel_connections {
-        let server: String = server.to_string();
-        let tx = tx.clone();
-
-        let task = tokio::spawn(async move {
-            let addr = format!("{server}:{port}");
-            let mut local_samples: Vec<Sample> = Vec::new();
-
-            match connect_tcp(&addr, socket_buffer).await {
-                Ok(mut stream) => {
-                    if let Err(e) = stream.set_nodelay(true) {
-                        tracing::debug!("TCP set_nodelay failed on download conn {i}: {e}");
-                    }
-                    if let Err(e) = stream.write_all(b"D").await {
-                        tracing::warn!("Failed to send download command on connection {i}: {e}");
-                        return local_samples;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-
-                    let mut buffer = vec![0u8; read_buffer_size];
-
-                    while start_time.elapsed() < duration {
-                        let read_start = Instant::now();
-                        let t_start_us = offset_us(start_time, read_start);
-                        match stream.read(&mut buffer).await {
-                            Ok(0) => {
-                                tracing::debug!("Server closed connection {i} (might be normal)");
-                                break;
-                            }
-                            Ok(n) => {
-                                let duration_us = read_start.elapsed().as_micros() as u64;
-                                let is_warmup = sample_is_warmup(
-                                    t_start_us.saturating_add(duration_us),
-                                    warmup,
-                                );
-                                let s =
-                                    Sample::success(t_start_us, duration_us, n as u64, is_warmup);
-                                local_samples.push(s.clone());
-                                let _ = tx.send(s);
-                            }
-                            Err(e) => {
-                                let duration_us = read_start.elapsed().as_micros() as u64;
-                                let is_warmup = sample_is_warmup(
-                                    t_start_us.saturating_add(duration_us),
-                                    warmup,
-                                );
-                                let s = Sample::failure(
-                                    t_start_us,
-                                    duration_us,
-                                    ConnectionError::Unknown(e.to_string()),
-                                    0,
-                                    is_warmup,
-                                );
-                                local_samples.push(s.clone());
-                                let _ = tx.send(s);
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("TCP connection error on connection {i}: {e}");
-                }
-            }
-
-            local_samples
-        });
-
-        tasks.push(task);
-    }
-
-    let results = futures::future::join_all(tasks).await;
-    drop(tx);
-    let _ = stats_collector
-        .finish(progress_bar, "Download complete".to_string())
-        .await;
-
-    let streams = collect_streams(results, "download");
-    let end_time = Instant::now();
-
-    Ok(ThroughputResult {
-        streams,
-        total_duration_us: measurement_duration_us(start_time, end_time, warmup),
-        timestamp: chrono::Utc::now(),
-        udp_stats: None,
-        udp_series: Vec::new(),
-        udp_series_window_us: 0,
-    })
+    local: LocalBind,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_upload_test(
-    server: &str,
-    port: u16,
-    parallel_connections: usize,
-    payload_size: usize,
-    duration: Duration,
-    warmup: Duration,
-    socket_buffer: Option<usize>,
-) -> Result<ThroughputResult> {
-    tracing::info!(
-        "Starting TCP upload test with {} payload size and {} parallel connections...",
-        format_bytes(payload_size).yellow(),
-        parallel_connections.to_string().yellow()
-    );
-
-    let progress_bar = create_progress_bar(ProgressBarType::Upload, duration);
-    let start_time = Instant::now();
-
-    // Shared, immutable payload: every connection sends the same bytes, so
-    // hold it behind an Arc and hand each task a refcount-bumped handle rather
-    // than copying `payload_size` bytes per connection.
-    let upload_data: Arc<[u8]> = {
-        let mut data = vec![0u8; payload_size];
-        rng().fill_bytes(&mut data);
-        Arc::from(data)
-    };
-
-    let (stats_collector, tx) =
-        ThroughputStatsCollector::new(progress_bar.clone(), start_time, duration);
-
-    let mut tasks = Vec::new();
-
-    for i in 0..parallel_connections {
-        let server = server.to_string();
-        let data = upload_data.clone();
-        let tx = tx.clone();
-
-        let task = tokio::spawn(async move {
-            let addr = format!("{server}:{port}");
-            let mut local_samples: Vec<Sample> = Vec::new();
-
-            // Reconnect-on-error loop. A flaky link can RST a single
-            // socket without killing the test; rebuild the connection
-            // and keep measuring. Bound the reconnect attempts so we
-            // can't busy-loop if the server is gone.
-            let mut reconnects_remaining: u32 = 5;
-            'outer: while start_time.elapsed() < duration {
-                let mut stream = match connect_tcp(&addr, socket_buffer).await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let now = Instant::now();
-                        let s = Sample::failure(
-                            offset_us(start_time, now),
-                            0,
-                            ConnectionError::ConnectionFailed(format!(
-                                "TCP connect (upload) on conn {i}: {e}"
-                            )),
-                            0,
-                            start_time.elapsed() < warmup,
-                        );
-                        local_samples.push(s.clone());
-                        let _ = tx.send(s);
-                        if reconnects_remaining == 0 {
-                            break 'outer;
-                        }
-                        reconnects_remaining -= 1;
-                        sleep(Duration::from_millis(100)).await;
-                        continue;
-                    }
-                };
-                if let Err(e) = stream.set_nodelay(true) {
-                    tracing::debug!("TCP set_nodelay failed on upload conn {i}: {e}");
-                }
-                if let Err(e) = stream.write_all(b"U").await {
-                    tracing::warn!("Failed to send upload command on connection {i}: {e}");
-                    if reconnects_remaining == 0 {
-                        break 'outer;
-                    }
-                    reconnects_remaining -= 1;
-                    continue;
-                }
-
-                while start_time.elapsed() < duration {
-                    let write_start = Instant::now();
-                    let t_start_us = offset_us(start_time, write_start);
-                    match stream.write_all(&data).await {
-                        Ok(_) => {
-                            let duration_us = write_start.elapsed().as_micros() as u64;
-                            let is_warmup =
-                                sample_is_warmup(t_start_us.saturating_add(duration_us), warmup);
-                            let s = Sample::success(
-                                t_start_us,
-                                duration_us,
-                                data.len() as u64,
-                                is_warmup,
-                            );
-                            local_samples.push(s.clone());
-                            let _ = tx.send(s);
-                        }
-                        Err(e) => {
-                            let duration_us = write_start.elapsed().as_micros() as u64;
-                            let is_warmup =
-                                sample_is_warmup(t_start_us.saturating_add(duration_us), warmup);
-                            let s = Sample::failure(
-                                t_start_us,
-                                duration_us,
-                                ConnectionError::TransferFailed(format!(
-                                    "TCP write on conn {i}: {e}"
-                                )),
-                                0,
-                                is_warmup,
-                            );
-                            local_samples.push(s.clone());
-                            let _ = tx.send(s);
-                            // Connection is dead; break inner loop so
-                            // outer reconnects (if budget remains).
-                            break;
-                        }
-                    }
-                }
-                if reconnects_remaining == 0 {
-                    break;
-                }
-                reconnects_remaining -= 1;
-            }
-
-            local_samples
-        });
-
-        tasks.push(task);
+impl Transfer {
+    fn new(config: &TcpTestConfig) -> Self {
+        Self {
+            addr: host_port(&config.server, config.port),
+            connections: config.parallel_connections,
+            read_buffer_size: config.read_buffer_size,
+            duration: config.duration,
+            warmup: config.warmup,
+            socket_buffer: config.socket_buffer,
+            local: config.local.clone(),
+        }
     }
 
-    let results = futures::future::join_all(tasks).await;
-    drop(tx);
-    let _ = stats_collector
-        .finish(progress_bar, "Upload complete".to_string())
-        .await;
+    async fn download(&self) -> ThroughputResult {
+        tracing::info!(
+            "Starting TCP download over {} connection(s)...",
+            self.connections.to_string().yellow()
+        );
+        let bar = create_progress_bar(ProgressBarType::Download, self.duration);
+        let start = Instant::now();
+        let (collector, tx) = ThroughputStatsCollector::new(bar.clone(), start, self.duration);
+        let tasks: Vec<_> = (0..self.connections)
+            .map(|_| {
+                let recorder = StreamRecorder::new(start, self.warmup, tx.clone());
+                tokio::spawn(self.clone().download_stream(start, recorder))
+            })
+            .collect();
+        drop(tx);
+        let joined = join_all(tasks).await;
+        let _ = collector.finish(bar, "Download complete".into()).await;
+        collect_streams("TCP download", joined, self.warmup, self.duration)
+    }
 
-    let streams = collect_streams(results, "upload");
-    let end_time = Instant::now();
+    async fn upload(&self, payload_size: usize) -> ThroughputResult {
+        tracing::info!(
+            "Starting TCP upload with {} payload size over {} connection(s)...",
+            format_bytes(payload_size).yellow(),
+            self.connections.to_string().yellow()
+        );
+        let payload = random_payload(payload_size);
+        let bar = create_progress_bar(ProgressBarType::Upload, self.duration);
+        let start = Instant::now();
+        let (collector, tx) = ThroughputStatsCollector::new(bar.clone(), start, self.duration);
+        let tasks: Vec<_> = (0..self.connections)
+            .map(|_| {
+                let recorder = StreamRecorder::new(start, self.warmup, tx.clone());
+                tokio::spawn(self.clone().upload_stream(payload.clone(), start, recorder))
+            })
+            .collect();
+        drop(tx);
+        let joined = join_all(tasks).await;
+        let _ = collector.finish(bar, "Upload complete".into()).await;
+        collect_streams("TCP upload", joined, self.warmup, self.duration)
+    }
 
-    Ok(ThroughputResult {
-        streams,
-        total_duration_us: measurement_duration_us(start_time, end_time, warmup),
-        timestamp: chrono::Utc::now(),
-        udp_stats: None,
-        udp_series: Vec::new(),
-        udp_series_window_us: 0,
-    })
+    /// Read and write at once on every connection. Returns `(download, upload)`,
+    /// directly comparable because both came from the same connections.
+    async fn full_duplex(&self, payload_size: usize) -> (ThroughputResult, ThroughputResult) {
+        tracing::info!(
+            "Starting TCP full-duplex with {} payload size over {} connection(s)...",
+            format_bytes(payload_size).yellow(),
+            self.connections.to_string().yellow()
+        );
+        let payload = random_payload(payload_size);
+        let dl_bar = create_progress_bar(ProgressBarType::Download, self.duration);
+        let ul_bar = create_progress_bar(ProgressBarType::Upload, self.duration);
+        let start = Instant::now();
+        let (dl_collector, dl_tx) =
+            ThroughputStatsCollector::new(dl_bar.clone(), start, self.duration);
+        let (ul_collector, ul_tx) =
+            ThroughputStatsCollector::new(ul_bar.clone(), start, self.duration);
+        let tasks: Vec<_> = (0..self.connections)
+            .map(|_| {
+                let dl = StreamRecorder::new(start, self.warmup, dl_tx.clone());
+                let ul = StreamRecorder::new(start, self.warmup, ul_tx.clone());
+                tokio::spawn(
+                    self.clone()
+                        .full_duplex_stream(payload.clone(), start, dl, ul),
+                )
+            })
+            .collect();
+        drop((dl_tx, ul_tx));
+        let mut downs = Vec::with_capacity(tasks.len());
+        let mut ups = Vec::with_capacity(tasks.len());
+        for joined in join_all(tasks).await {
+            let (dl, ul) = joined.unwrap_or_else(|e| {
+                tracing::error!("TCP full-duplex task panicked or was cancelled: {e}");
+                Default::default()
+            });
+            downs.push(Ok(dl));
+            ups.push(Ok(ul));
+        }
+        let _ = dl_collector
+            .finish(dl_bar, "Full-duplex download complete".into())
+            .await;
+        let _ = ul_collector
+            .finish(ul_bar, "Full-duplex upload complete".into())
+            .await;
+        (
+            collect_streams("TCP full-duplex", downs, self.warmup, self.duration),
+            collect_streams("TCP full-duplex", ups, self.warmup, self.duration),
+        )
+    }
+
+    /// Connect and send `command`.
+    async fn open(&self, command: &[u8]) -> std::io::Result<TcpStream> {
+        let mut stream = connect_tcp(&self.addr, self.socket_buffer, &self.local).await?;
+        if let Err(e) = stream.set_nodelay(true) {
+            tracing::debug!("TCP set_nodelay failed: {e}");
+        }
+        stream.write_all(command).await?;
+        Ok(stream)
+    }
+
+    fn deadline(&self, start: Instant) -> tokio::time::Instant {
+        tokio::time::Instant::from_std(start + self.duration)
+    }
+
+    async fn download_stream(self, start: Instant, mut recorder: StreamRecorder) -> StreamOutput {
+        let deadline = self.deadline(start);
+        let mut failures = 0;
+        while start.elapsed() < self.duration && failures < MAX_FAILURES {
+            let attempt = Instant::now();
+            match timeout_at(deadline, self.open(b"D")).await {
+                Ok(Ok(mut stream)) => {
+                    self.read_until(deadline, &mut stream, &mut recorder).await;
+                    abort(stream);
+                }
+                Ok(Err(e)) => recorder.failed(attempt, connect_error(e)),
+                Err(_) => break,
+            }
+            if start.elapsed() < self.duration {
+                failures += 1;
+                sleep(RETRY_DELAY).await;
+            }
+        }
+        recorder.finish()
+    }
+
+    async fn upload_stream(
+        self,
+        payload: Bytes,
+        start: Instant,
+        mut recorder: StreamRecorder,
+    ) -> StreamOutput {
+        let deadline = self.deadline(start);
+        let mut sessions = Vec::new();
+        let mut failures = 0;
+        while start.elapsed() < self.duration && failures < MAX_FAILURES {
+            let attempt = Instant::now();
+            let (session, command) = upload_command(b'U');
+            match timeout_at(deadline, self.open(&command)).await {
+                Ok(Ok(mut stream)) => {
+                    sessions.push((Instant::now(), session));
+                    write_until(deadline, &payload, &mut stream, &mut recorder).await;
+                    abort(stream);
+                }
+                Ok(Err(e)) => recorder.failed(attempt, connect_error(e)),
+                Err(_) => break,
+            }
+            if start.elapsed() < self.duration {
+                failures += 1;
+                sleep(RETRY_DELAY).await;
+            }
+        }
+        recorder.finish_upload(self.timelines(sessions).await)
+    }
+
+    async fn full_duplex_stream(
+        self,
+        payload: Bytes,
+        start: Instant,
+        mut dl: StreamRecorder,
+        mut ul: StreamRecorder,
+    ) -> (StreamOutput, StreamOutput) {
+        let deadline = self.deadline(start);
+        let (session, command) = upload_command(b'F');
+        let mut stream = match timeout_at(deadline, self.open(&command)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e)) => {
+                let message = e.to_string();
+                dl.failed(start, connect_error(e));
+                ul.failed(start, ConnectionError::ConnectionFailed(message));
+                return (dl.finish(), ul.finish());
+            }
+            Err(_) => return (dl.finish(), ul.finish()),
+        };
+        let began = Instant::now();
+        let (mut read_half, mut write_half) = stream.split();
+        tokio::join!(
+            self.read_until(deadline, &mut read_half, &mut dl),
+            write_until(deadline, &payload, &mut write_half, &mut ul),
+        );
+        abort(stream);
+        let timelines = self.timelines(vec![(began, session)]).await;
+        (dl.finish(), ul.finish_upload(timelines))
+    }
+
+    async fn read_until(
+        &self,
+        deadline: tokio::time::Instant,
+        reader: &mut (impl AsyncRead + Unpin),
+        recorder: &mut StreamRecorder,
+    ) {
+        let mut buf = vec![0u8; self.read_buffer_size];
+        while tokio::time::Instant::now() < deadline {
+            let op_start = Instant::now();
+            match timeout_at(deadline, reader.read(&mut buf)).await {
+                Ok(Ok(0)) => {
+                    let e = "the server closed the connection mid-test".into();
+                    return recorder.failed(op_start, ConnectionError::TransferFailed(e));
+                }
+                Ok(Ok(n)) => recorder.transferred(op_start, n as u64),
+                Ok(Err(e)) => {
+                    let e = ConnectionError::TransferFailed(e.to_string());
+                    return recorder.failed(op_start, e);
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Fetch the server's arrival timeline for each session, or `None` if
+    /// any of them is unavailable.
+    async fn timelines(
+        &self,
+        sessions: Vec<(Instant, SessionId)>,
+    ) -> Option<Vec<(Instant, ArrivalSeries)>> {
+        let mut timelines = Vec::with_capacity(sessions.len());
+        for (began, session) in sessions {
+            let fetch = async {
+                let mut stream = connect_tcp(&self.addr, self.socket_buffer, &self.local).await?;
+                let (mut read_half, mut write_half) = stream.split();
+                client_report_io(&mut read_half, &mut write_half, &session).await
+            };
+            match timeout(REPORT_TIMEOUT, fetch).await {
+                Ok(Ok(series)) => timelines.push((began, series)),
+                Ok(Err(e)) => {
+                    tracing::debug!("TCP delivery report failed: {e}");
+                    return None;
+                }
+                Err(_) => {
+                    tracing::debug!("TCP delivery report timed out");
+                    return None;
+                }
+            }
+        }
+        Some(timelines)
+    }
+}
+
+fn connect_error(e: std::io::Error) -> ConnectionError {
+    ConnectionError::ConnectionFailed(e.to_string())
+}
+
+async fn write_until(
+    deadline: tokio::time::Instant,
+    payload: &Bytes,
+    writer: &mut (impl AsyncWrite + Unpin),
+    recorder: &mut StreamRecorder,
+) {
+    // `timeout_at` polls the transfer first, so on a link that never makes it
+    // wait the deadline has to be checked here too.
+    while tokio::time::Instant::now() < deadline {
+        let op_start = Instant::now();
+        match timeout_at(deadline, writer.write_all(payload)).await {
+            Ok(Ok(())) => recorder.transferred(op_start, payload.len() as u64),
+            Ok(Err(e)) => {
+                let e = ConnectionError::TransferFailed(e.to_string());
+                return recorder.failed(op_start, e);
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// Close with a reset. A normal close would keep delivering whatever is
+/// still buffered, delaying the report and competing with the next test.
+fn abort(stream: TcpStream) {
+    if let Err(e) = socket2::SockRef::from(&stream).set_linger(Some(Duration::ZERO)) {
+        tracing::debug!("TCP set_linger failed: {e}");
+    }
 }

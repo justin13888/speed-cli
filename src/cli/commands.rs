@@ -1,6 +1,8 @@
 use std::{net::IpAddr, path::PathBuf};
 
-use crate::constants::DEFAULT_CONTROL_PORT;
+use crate::constants::{DEFAULT_CONTROL_PORT, DEFAULT_UDP_RATE_MBPS};
+use crate::utils::allow::IpBlock;
+use crate::utils::net::LocalBind;
 use crate::{ClientMode, CongestionAlgorithm, TestType};
 use clap::{Subcommand, ValueEnum};
 
@@ -8,6 +10,66 @@ use clap::{Subcommand, ValueEnum};
 pub enum AccountingArg {
     Goodput,
     Wire,
+}
+
+/// What result the user expects, and how hard to look.
+#[derive(Debug, Clone, clap::Args)]
+pub struct ExpectArgs {
+    /// Expected download (server to client) goodput in Mbps. The command
+    /// then exits with 0 if the link delivers it, 2 if not, 3 if the runs
+    /// are too noisy to tell, and 1 if the test couldn't run.
+    #[arg(long, value_name = "MBPS", value_parser = positive)]
+    pub expect_down: Option<f64>,
+
+    /// Expected upload (client to server) goodput in Mbps.
+    #[arg(long, value_name = "MBPS", value_parser = positive)]
+    pub expect_up: Option<f64>,
+
+    /// How far below the expectation still passes, in percent.
+    #[arg(long, value_name = "PERCENT", default_value_t = 10.0, value_parser = percent)]
+    pub tolerance: f64,
+
+    /// Run the test this many times and report the median and spread.
+    /// Exports get a `-runN` suffix.
+    #[arg(long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=1000))]
+    pub repeat: u16,
+}
+
+fn positive(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(v) if v.is_finite() && v > 0.0 => Ok(v),
+        _ => Err("must be a positive number".into()),
+    }
+}
+
+fn percent(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(v) if (0.0..100.0).contains(&v) => Ok(v),
+        _ => Err("must be at least 0 and below 100".into()),
+    }
+}
+
+/// Where client traffic leaves this machine.
+#[derive(Debug, Clone, clap::Args)]
+pub struct LocalArgs {
+    /// Send from this local IP address. On Linux this sets the source
+    /// address but not the route; add --interface to pin that too.
+    #[arg(long, value_name = "IP")]
+    bind: Option<IpAddr>,
+
+    /// Send through this network interface, e.g. `wg0` (Linux only; no
+    /// root needed since 5.7).
+    #[arg(long, value_name = "NAME")]
+    interface: Option<String>,
+}
+
+impl From<LocalArgs> for LocalBind {
+    fn from(args: LocalArgs) -> Self {
+        Self {
+            addr: args.bind,
+            interface: args.interface,
+        }
+    }
 }
 
 /// Protocols a server can serve. `Http` enables HTTP/1.1 and h2c; `Https` is
@@ -26,6 +88,12 @@ pub enum ServerProtocol {
 pub enum Commands {
     /// Run as client
     Client {
+        #[command(flatten)]
+        local: LocalArgs,
+
+        #[command(flatten)]
+        expect: ExpectArgs,
+
         /// Server hostname or IP address (e.g., 192.168.1.1, google.com).
         #[arg(short, long, default_value = "127.0.0.1")]
         server: String,
@@ -82,10 +150,11 @@ pub enum Commands {
         #[arg(long, value_enum, default_value_t = AccountingArg::Goodput)]
         accounting: AccountingArg,
 
-        /// Target send rate for UDP tests in megabits per second. 0
-        /// (the default) means "saturate".
-        #[arg(long, default_value = "0")]
-        target_rate_mbps: u64,
+        /// Target payload rate for UDP tests, in megabits per second across
+        /// all streams. 0 means "saturate". Default: 100, or 0 for
+        /// `--type latency-load`, whose point is to fill the link.
+        #[arg(long)]
+        target_rate_mbps: Option<u64>,
 
         /// Congestion controller for the QUIC-based protocols (`-p quic`,
         /// `-p http3`), applied on both sides via the server's matching
@@ -119,9 +188,17 @@ pub enum Commands {
         #[arg(long = "protocol", value_enum)]
         protocols: Vec<ServerProtocol>,
 
-        /// Bind to specific interface. Defaults to 0.0.0.0
+        /// Local IP address to listen on. The default, 0.0.0.0, is every
+        /// IPv4 address of this machine; use e.g. its VPN address to serve
+        /// only that network.
         #[arg(short, long, default_value = "0.0.0.0")]
         bind: IpAddr,
+
+        /// Accept only clients from this IP address or CIDR block
+        /// (repeatable), on every listener. Default: anyone who can reach
+        /// the server.
+        #[arg(long, value_name = "IP[/PREFIX]")]
+        allow: Vec<IpBlock>,
 
         /// Control / handshake endpoint port. The one port a user
         /// normally picks; everything else is auto-assigned.
@@ -186,6 +263,9 @@ pub enum Commands {
     /// advertises — TCP, UDP, raw QUIC, HTTP/1.1, h2c, HTTP/2-TLS and
     /// HTTP/3 — producing one combined report.
     Suite {
+        #[command(flatten)]
+        local: LocalArgs,
+
         /// Server hostname or IP. Defaults to 127.0.0.1.
         #[arg(short, long, default_value = "127.0.0.1")]
         server: String,
@@ -209,7 +289,7 @@ pub enum Commands {
         connections: Option<usize>,
 
         /// UDP target rate in Mbps for throughput phase. 0 = saturate.
-        #[arg(long, default_value = "100")]
+        #[arg(long, default_value_t = DEFAULT_UDP_RATE_MBPS)]
         udp_target_rate_mbps: u64,
 
         /// Skip TLS phases (HTTP/2-TLS, HTTP/3) even if the server

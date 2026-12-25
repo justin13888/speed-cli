@@ -20,6 +20,7 @@ fn server_config() -> HttpServerConfig {
     HttpServerConfig {
         enable_cors: true,
         max_upload_size: 8 * 1024 * 1024,
+        allow: Default::default(),
     }
 }
 

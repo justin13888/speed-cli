@@ -54,21 +54,35 @@ pub struct StreamSamples {
 }
 
 impl StreamSamples {
-    pub fn bytes_transferred(&self) -> u64 {
+    /// Payload bytes this stream moved inside `[start_us, end_us)`. A
+    /// sample crossing an edge counts for the share of its duration that
+    /// lies inside.
+    pub fn bytes_in_window(&self, start_us: u64, end_us: u64) -> f64 {
         self.samples
             .iter()
-            .filter(|s| !s.is_warmup && s.is_success())
-            .map(|s| s.bytes)
+            .map(|s| s.bytes_in_window(start_us, end_us))
             .sum()
     }
+}
 
-    /// Average throughput for this stream over the given window, in
-    /// bits per second.
-    pub fn avg_throughput_bps(&self, window: Duration) -> f64 {
-        if window.is_zero() {
-            return 0.0;
-        }
-        (self.bytes_transferred() as f64 * 8.0) / window.as_secs_f64()
+/// Which end of the transfer counted the bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MeasuredBy {
+    /// Counted where they arrived: what the path really delivered.
+    #[default]
+    Receiver,
+    /// Counted where they were sent, because the receiver's report never
+    /// came back. Includes data that was only buffered.
+    Sender,
+}
+
+impl fmt::Display for MeasuredBy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            MeasuredBy::Receiver => "receiver",
+            MeasuredBy::Sender => "sender (no delivery report; may read high)",
+        })
     }
 }
 
@@ -78,9 +92,24 @@ pub struct ThroughputResult {
     /// observations - aggregate metrics are computed by iterating these
     /// lazily.
     pub streams: Vec<StreamSamples>,
-    /// Total measurement duration (post-warmup), in microseconds.
+    /// Start of the measurement window on the samples' time axis, in
+    /// microseconds: the end of warmup.
+    pub window_start_us: u64,
+    /// Width of the measurement window (requested duration minus warmup),
+    /// in microseconds. Fixed up front rather than stretched to whenever
+    /// the last operation finished, so a straggler can't dilute the
+    /// average.
     pub total_duration_us: u64,
     pub timestamp: DateTime<Utc>,
+
+    /// Which end counted the bytes.
+    #[serde(default)]
+    pub measured_by: MeasuredBy,
+
+    /// HTTP-only: requests that completed inside the window. `None` for
+    /// protocols without a request concept.
+    #[serde(default)]
+    pub completed_requests: Option<u64>,
 
     /// UDP-only: aggregate receiver-side packet stats. Populated locally
     /// for UDP download and from the server REPORT for UDP upload.
@@ -159,6 +188,23 @@ pub struct UdpStatsBucket {
 }
 
 impl ThroughputResult {
+    /// A result measured over the fixed window `[warmup, duration)`.
+    pub fn new(streams: Vec<StreamSamples>, warmup: Duration, duration: Duration) -> Self {
+        Self {
+            streams,
+            window_start_us: warmup.as_micros() as u64,
+            // The CLI rejects warmup >= duration; the floor only keeps a
+            // library caller from dividing by zero.
+            total_duration_us: (duration.saturating_sub(warmup).as_micros() as u64).max(1),
+            timestamp: Utc::now(),
+            measured_by: MeasuredBy::default(),
+            completed_requests: None,
+            udp_stats: None,
+            udp_series: Vec::new(),
+            udp_series_window_us: 0,
+        }
+    }
+
     /// Iterator over every sample across every stream. Aggregate metrics
     /// build on this; warmup-aware variants below filter out
     /// `is_warmup` samples.
@@ -200,6 +246,16 @@ impl fmt::Display for ThroughputResult {
                 DECIMAL.base_unit(BaseUnit::Bit).suffix("/s"),
             )
             .magenta()
+        )?;
+
+        writeln!(
+            f,
+            "  {}: {}",
+            "Measured By".bright_green().bold(),
+            match self.measured_by {
+                MeasuredBy::Receiver => self.measured_by.to_string().normal(),
+                MeasuredBy::Sender => self.measured_by.to_string().yellow(),
+            }
         )?;
 
         // Per-window throughput percentiles. These describe the spread of
@@ -280,7 +336,8 @@ impl fmt::Display for ThroughputResult {
         if self.streams.len() > 1 {
             writeln!(f, "  {}:", "Per-Stream".bright_green().bold())?;
             for s in &self.streams {
-                let bps = s.avg_throughput_bps(self.total_duration());
+                let bytes = s.bytes_in_window(self.window_start_us, self.window_end_us());
+                let bps = bytes * 8.0 / self.total_duration().as_secs_f64();
                 writeln!(
                     f,
                     "    stream {:>3}: {} ({} samples)",
@@ -370,12 +427,18 @@ impl ThroughputResult {
         self.non_warmup_iter().count()
     }
 
-    /// Total bytes transferred across non-warmup successful samples.
+    /// End of the measurement window on the samples' time axis.
+    fn window_end_us(&self) -> u64 {
+        self.window_start_us.saturating_add(self.total_duration_us)
+    }
+
+    /// Total payload bytes transferred inside the measurement window.
     pub fn bytes_transferred(&self) -> u64 {
-        self.non_warmup_iter()
-            .filter(|s| s.is_success())
-            .map(|s| s.bytes)
-            .sum()
+        self.streams
+            .iter()
+            .map(|s| s.bytes_in_window(self.window_start_us, self.window_end_us()))
+            .sum::<f64>()
+            .round() as u64
     }
 
     /// Average throughput in bytes per second.
@@ -386,23 +449,10 @@ impl ThroughputResult {
         (self.bytes_transferred() as f64) / (self.total_duration_us as f64 / 1_000_000.0)
     }
 
-    /// Estimate wire-rate average throughput in bits per second by adding
-    /// per-segment / per-packet framing overhead to the goodput numbers.
-    pub fn avg_throughput_wire_bps(&self, overhead_per_segment: usize, mtu: usize) -> f64 {
-        if self.total_duration_us == 0 || mtu == 0 {
-            return 0.0;
-        }
-        let payload_per_segment = mtu.saturating_sub(overhead_per_segment).max(1) as u64;
-        let total_overhead: u64 = self
-            .non_warmup_iter()
-            .filter(|s| s.is_success())
-            .map(|s| {
-                let segments = s.bytes.div_ceil(payload_per_segment);
-                segments * overhead_per_segment as u64
-            })
-            .sum();
-        let total_wire_bytes = self.bytes_transferred() + total_overhead;
-        (total_wire_bytes as f64 * 8.0) / (self.total_duration_us as f64 / 1_000_000.0)
+    /// Estimate wire-rate average throughput in bits per second: goodput
+    /// plus `overhead` header bytes for every `payload` bytes carried.
+    pub fn avg_throughput_wire_bps(&self, overhead: usize, payload: usize) -> f64 {
+        self.avg_throughput() * 8.0 * (1.0 + overhead as f64 / payload.max(1) as f64)
     }
 
     /// Bucket width (microseconds) for the windowed throughput series.
@@ -422,93 +472,46 @@ impl ThroughputResult {
         (self.total_duration_us / TARGET_WINDOWS).clamp(MIN_WINDOW_US, MAX_WINDOW_US)
     }
 
-    /// Aggregate, mass-conserving per-window throughput series in bits/sec.
+    /// Aggregate per-window throughput series in bits/sec, in time order.
     ///
-    /// Every non-warmup successful sample's bytes are spread across the
-    /// wall-clock windows its `[t_start, t_start + duration)` interval
-    /// overlaps, in proportion to the overlap. This is the same
-    /// methodology as [`avg_throughput`]: a slow 8 MB HTTP request that
-    /// spans seconds is treated as a constant-rate flow over its real
-    /// duration rather than as one instantaneous spike, and a UDP send
-    /// whose duration is shorter than a window lands entirely in one
-    /// window. Because the spread conserves mass
-    /// (`Σ window_bytes == bytes_transferred()`) and each window's rate is
-    /// `window_bytes * 8 / window_width`, the time-weighted mean of this
-    /// series equals `avg_throughput() * 8` exactly — so the percentiles
-    /// taken over it always satisfy `min ≤ avg ≤ max`. (The old per-sample
-    /// instantaneous rate excluded inter-op gaps — pacing sleeps, request
-    /// setup — and so could report a `min` above the wall-clock average.)
+    /// Each sample's bytes are spread over the windows its interval overlaps,
+    /// in proportion to the overlap — the same rule [`bytes_transferred`]
+    /// applies at the edges of the measurement window. The time-weighted mean
+    /// of this series therefore equals the reported average, so percentiles
+    /// taken over it always satisfy `min <= avg <= max`.
     ///
-    /// Returns one bits/sec value per window, in time order (unsorted).
-    /// Empty when there are no successful samples.
+    /// Empty when nothing succeeded inside the window.
+    ///
+    /// [`bytes_transferred`]: Self::bytes_transferred
     fn windowed_bps_series(&self, window_us: u64) -> Vec<f64> {
         let window_us = window_us.max(1);
-        let span_us = self.total_duration_us;
-        if span_us == 0 {
-            return Vec::new();
-        }
-
-        // Origin = first non-warmup sample start. Sample times include the
-        // warmup window; `total_duration_us` excludes it (see
-        // `engine::sampler::measurement_duration_us`), so anchor the series
-        // to the first measured sample to keep the two axes aligned.
-        let origin = self
-            .non_warmup_iter()
-            .filter(|s| s.is_success())
-            .map(|s| s.t_start_us)
-            .min();
-        let Some(origin) = origin else {
-            return Vec::new();
-        };
-
-        let n_windows = span_us.div_ceil(window_us) as usize;
-        if n_windows == 0 {
-            return Vec::new();
-        }
-        let mut bytes_per_window = vec![0f64; n_windows];
-
-        for s in self.non_warmup_iter().filter(|s| s.is_success()) {
-            let bytes = s.bytes as f64;
-            if bytes == 0.0 {
+        let (start, end) = (self.window_start_us, self.window_end_us());
+        let mut bytes = vec![0f64; self.total_duration_us.div_ceil(window_us) as usize];
+        let mut any = false;
+        for s in self.samples_iter().filter(|s| s.is_success()) {
+            // Zero-length samples still occupy the instant they completed.
+            let from = s.t_start_us.max(start);
+            let to = (s.t_start_us + s.duration_us.max(1)).min(end);
+            if from >= to {
                 continue;
             }
-            // Sample interval on the post-warmup axis, clamped into
-            // [0, span). A sample that starts at/after the span end (clock
-            // skew at the boundary) or runs past it has its full byte count
-            // squeezed into the remaining windows so no mass is lost.
-            let raw_start = s.t_start_us.saturating_sub(origin);
-            let start = raw_start.min(span_us - 1);
-            let raw_end = raw_start.saturating_add(s.duration_us.max(1));
-            let end = raw_end.min(span_us).max(start + 1);
-            let sample_span = (end - start) as f64;
-
-            let first = (start / window_us) as usize;
-            let last = (((end - 1) / window_us) as usize).min(n_windows - 1);
-            for (w, bucket) in bytes_per_window
-                .iter_mut()
-                .enumerate()
-                .skip(first)
-                .take(last + 1 - first)
-            {
-                let w_start = (w as u64) * window_us;
-                let w_end = (w_start + window_us).min(span_us);
-                let overlap = end.min(w_end).saturating_sub(start.max(w_start));
-                if overlap > 0 {
-                    *bucket += bytes * (overlap as f64 / sample_span);
-                }
+            any = true;
+            let (first, last) = ((from - start) / window_us, (to - 1 - start) / window_us);
+            for w in first..=last {
+                let w_start = start + w * window_us;
+                bytes[w as usize] += s.bytes_in_window(w_start, (w_start + window_us).min(end));
             }
         }
-
-        (0..n_windows)
-            .map(|w| {
-                let w_start = (w as u64) * window_us;
-                let w_end = (w_start + window_us).min(span_us);
-                let width_s = (w_end - w_start) as f64 / 1_000_000.0;
-                if width_s <= 0.0 {
-                    0.0
-                } else {
-                    (bytes_per_window[w] * 8.0) / width_s
-                }
+        if !any {
+            return Vec::new();
+        }
+        bytes
+            .iter()
+            .enumerate()
+            .map(|(w, bytes)| {
+                let w_start = w as u64 * window_us;
+                let width = window_us.min(self.total_duration_us - w_start);
+                bytes * 8.0 * 1_000_000.0 / width as f64
             })
             .collect()
     }
@@ -556,18 +559,11 @@ impl ThroughputResult {
         self.connection_success_rate()
     }
 
-    /// Successful application-level requests per second.
-    ///
-    /// For HTTP every sample is exactly one request (`download_chunk` is one
-    /// GET, `upload_chunk` is one POST), so this is the request rate. For
-    /// TCP/UDP/QUIC a sample is a read/packet rather than a request, so the
-    /// figure is not meaningful — callers gate its display on the protocol.
-    pub fn requests_per_second(&self) -> f64 {
-        if self.total_duration_us == 0 {
-            return 0.0;
-        }
-        let ok = self.non_warmup_iter().filter(|s| s.is_success()).count();
-        (ok as f64) / (self.total_duration_us as f64 / 1_000_000.0)
+    /// Completed application-level requests per second, or `None` for
+    /// protocols without a request concept.
+    pub fn requests_per_second(&self) -> Option<f64> {
+        self.completed_requests
+            .map(|n| n as f64 * 1_000_000.0 / self.total_duration_us as f64)
     }
 
     /// `(total_retries, failed_after_retry)`. Retries are observable only on
@@ -611,21 +607,15 @@ impl ThroughputResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
 
     fn result_from(samples: Vec<Sample>, total_duration_us: u64) -> ThroughputResult {
-        ThroughputResult {
-            streams: vec![StreamSamples {
-                stream_id: 0,
-                start_offset_us: samples.first().map(|s| s.t_start_us).unwrap_or(0),
-                samples,
-            }],
-            total_duration_us,
-            timestamp: Utc::now(),
-            udp_stats: None,
-            udp_series: Vec::new(),
-            udp_series_window_us: 0,
-        }
+        let streams = vec![StreamSamples {
+            stream_id: 0,
+            start_offset_us: samples.first().map(|s| s.t_start_us).unwrap_or(0),
+            samples,
+        }];
+        let window = Duration::from_micros(total_duration_us);
+        ThroughputResult::new(streams, Duration::ZERO, window)
     }
 
     /// The core invariant the windowing rework guarantees: the windowed
@@ -703,27 +693,43 @@ mod tests {
     }
 
     #[test]
-    fn requests_per_second_counts_successful_samples_over_duration() {
-        // 20 successful requests over a 2s measurement window -> 10 req/s. A
-        // warmup sample and a failed sample must not count.
-        let mut samples: Vec<Sample> = (0..20)
-            .map(|i| Sample::success(i * 1000, 100, 4096, false))
-            .collect();
-        samples.push(Sample::success(0, 100, 4096, true)); // warmup, excluded
-        samples.push(Sample::failure(
-            0,
-            100,
-            ConnectionError::Timeout("x".into()),
-            0,
-            false,
-        )); // failure, excluded
-        let r = result_from(samples, 2_000_000);
-        assert!((r.requests_per_second() - 10.0).abs() < 1e-9);
+    fn samples_crossing_the_window_edges_count_only_their_share() {
+        // 4 s of a constant 1 MB/s, as two slow requests, measured over
+        // [1 s, 3 s). Counting whole requests would report 4 MB over 2 s:
+        // double the true rate.
+        let mut r = result_from(
+            vec![
+                Sample::success(0, 2_000_000, 2_000_000, false),
+                Sample::success(2_000_000, 2_000_000, 2_000_000, false),
+            ],
+            2_000_000,
+        );
+        r.window_start_us = 1_000_000;
+        assert_eq!(r.bytes_transferred(), 2_000_000);
+        assert!((r.avg_throughput() - 1_000_000.0).abs() < 1.0);
+        assert_min_le_avg_le_max(&r);
+        assert!((r.min_throughput_bps().unwrap() - 8_000_000.0).abs() < 100.0);
     }
 
     #[test]
-    fn requests_per_second_zero_duration_is_zero() {
-        let r = result_from(vec![Sample::success(0, 100, 4096, false)], 0);
-        assert_eq!(r.requests_per_second(), 0.0);
+    fn samples_outside_the_window_do_not_count() {
+        let mut r = result_from(
+            vec![
+                Sample::success(0, 500_000, 1_000, true),
+                Sample::success(5_000_000, 500_000, 1_000, false),
+            ],
+            2_000_000,
+        );
+        r.window_start_us = 1_000_000;
+        assert_eq!(r.bytes_transferred(), 0);
+        assert!(r.max_throughput_bps().is_none());
+    }
+
+    #[test]
+    fn requests_per_second_uses_completed_requests() {
+        let mut r = result_from(vec![Sample::success(0, 100, 4096, false)], 2_000_000);
+        assert_eq!(r.requests_per_second(), None);
+        r.completed_requests = Some(20);
+        assert_eq!(r.requests_per_second(), Some(10.0));
     }
 }

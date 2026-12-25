@@ -12,7 +12,7 @@ use crate::utils::logging::ColorChoice;
 // the single source of truth shared with report metadata.
 #[command(version = crate::build_info::LONG_VERSION.as_str())]
 #[command(
-    about = "A comprehensive network performance measurement tool for TCP-based, UDP-based, HTTP-based protocols"
+    about = "Verify that the path between two machines delivers the speed you expect, over TCP, UDP, QUIC and HTTP"
 )]
 #[command(
     long_about = "A multi-protocol network performance tool. Measures throughput, latency, \

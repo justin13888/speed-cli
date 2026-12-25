@@ -67,7 +67,7 @@ async fn connect_tcp_reaches_a_listener() -> Result<()> {
     let addr = listener.local_addr()?;
     let accept = tokio::spawn(async move { listener.accept().await });
 
-    let stream = connect_tcp(&addr.to_string(), Some(1 << 20)).await?;
+    let stream = connect_tcp(&addr.to_string(), Some(1 << 20), &Default::default()).await?;
     assert_eq!(stream.peer_addr()?, addr);
     accept.await??;
     Ok(())

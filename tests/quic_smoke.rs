@@ -20,6 +20,7 @@ async fn roundtrip(congestion: CongestionAlgorithm) -> Result<()> {
         tls: TlsMaterial::self_signed()?,
         buffer_size: 65536,
         congestion,
+        allow: Default::default(),
     };
     let (endpoint, port) = bind_quic("127.0.0.1:0".parse().unwrap(), &cfg)?;
 

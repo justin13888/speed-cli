@@ -19,6 +19,7 @@ use crate::performance::http::server::{
 use crate::performance::quic::server::{QuicServerConfig, bind_quic, run_quic_server};
 use crate::performance::tcp::server::run_tcp_server_on;
 use crate::performance::udp::server::BlasterServer;
+use crate::utils::allow::AllowList;
 use crate::utils::net::{bind_std_tcp_listener, bind_tcp_listener};
 use crate::utils::tls::TlsMaterial;
 
@@ -63,6 +64,8 @@ pub struct ServerRuntime {
     /// keeps kernel autotuning for TCP and the enlarged default for
     /// UDP. Listener-level for TCP: accepted sockets inherit it.
     pub socket_buffer: Option<usize>,
+    /// Clients every listener accepts.
+    pub allow: AllowList,
 }
 
 /// A test listener whose socket is already bound but not yet serving.
@@ -131,7 +134,8 @@ pub async fn bind_all(
     if enabled.udp {
         let server = BlasterServer::new(addr(rt.bind, overrides.udp), rt.socket_buffer)
             .await
-            .wrap_err("binding UDP blaster listener")?;
+            .wrap_err("binding UDP blaster listener")?
+            .with_allow(rt.allow.clone());
         let port = server.local_addr()?.port();
         push(
             TestTransport::UdpBlaster,
@@ -195,6 +199,7 @@ pub async fn bind_all(
                 max_upload_size: rt.max_upload_size,
                 tls: rt.tls.clone(),
                 congestion,
+                allow: rt.allow.clone(),
             };
             let (endpoint, port) = bind_h3(addr(rt.bind, port_override), &cfg)?;
             push(
@@ -217,6 +222,7 @@ pub async fn bind_all(
                 tls: rt.tls.clone(),
                 buffer_size: rt.buffer_size,
                 congestion,
+                allow: rt.allow.clone(),
             };
             let (endpoint, port) = bind_quic(addr(rt.bind, port_override), &cfg)?;
             push(
@@ -249,10 +255,13 @@ impl BoundListeners {
             let max_upload_size = rt.max_upload_size;
             let buffer_size = rt.buffer_size;
             let tls = rt.tls.clone();
+            let allow = rt.allow.clone();
 
             let _ = transport;
             let (label, handle): (&'static str, JoinHandle<Result<()>>) = match listener {
-                BoundListener::TcpRaw(l) => ("TCP", tokio::spawn(run_tcp_server_on(l, cancel))),
+                BoundListener::TcpRaw(l) => {
+                    ("TCP", tokio::spawn(run_tcp_server_on(l, allow, cancel)))
+                }
                 BoundListener::UdpBlaster(server) => {
                     ("UDP", tokio::spawn(async move { server.run(cancel).await }))
                 }
@@ -263,6 +272,7 @@ impl BoundListeners {
                         HttpServerConfig {
                             enable_cors,
                             max_upload_size,
+                            allow,
                         },
                         cancel,
                     )),
@@ -274,6 +284,7 @@ impl BoundListeners {
                         HttpServerConfig {
                             enable_cors,
                             max_upload_size,
+                            allow,
                         },
                         cancel,
                     )),
@@ -282,7 +293,12 @@ impl BoundListeners {
                     "HTTPS",
                     tokio::spawn(async move {
                         let rustls = tls.axum_rustls_config()?;
-                        run_https_server(l, rustls, enable_cors, max_upload_size, cancel).await
+                        let config = HttpServerConfig {
+                            enable_cors,
+                            max_upload_size,
+                            allow,
+                        };
+                        run_https_server(l, rustls, config, cancel).await
                     }),
                 ),
                 BoundListener::Http3(endpoint, congestion) => (
@@ -296,6 +312,7 @@ impl BoundListeners {
                             max_upload_size,
                             tls,
                             congestion,
+                            allow,
                         },
                         cancel,
                     )),
@@ -311,6 +328,7 @@ impl BoundListeners {
                             tls,
                             buffer_size,
                             congestion,
+                            allow,
                         },
                         cancel,
                     )),

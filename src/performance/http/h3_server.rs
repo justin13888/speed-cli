@@ -16,9 +16,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::CongestionAlgorithm;
 use crate::constants::DEFAULT_CHUNK_SIZE;
+use crate::performance::engine::ArrivalSeries;
 use crate::performance::http::payload;
 use crate::performance::http::server::{SERVER_ID_HEADER, server_identity_header_value};
-use crate::performance::quic::quic_transport_config;
+use crate::performance::quic::{close_endpoint, quic_endpoint, quic_transport_config};
+use crate::utils::allow::AllowList;
 use crate::utils::tls::TlsMaterial;
 
 /// Configuration for the HTTP/3 server.
@@ -31,6 +33,8 @@ pub struct Http3ServerConfig {
     /// listener per algorithm; clients choose by dialing the matching
     /// advertised port.
     pub congestion: CongestionAlgorithm,
+    /// Clients to accept.
+    pub allow: AllowList,
 }
 
 /// Bind a QUIC endpoint for HTTP/3 on `addr` (port `0` => OS-assigned).
@@ -41,7 +45,9 @@ pub fn bind_h3(addr: SocketAddr, cfg: &Http3ServerConfig) -> Result<(quinn::Endp
         .map_err(|e| eyre!("HTTP/3 QUIC crypto config: {e}"))?;
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic));
     server_config.transport_config(quic_transport_config(cfg.congestion));
-    let endpoint = quinn::Endpoint::server(server_config, addr)
+    let endpoint = std::net::UdpSocket::bind(addr)
+        .map_err(eyre::Report::from)
+        .and_then(|socket| quic_endpoint(socket, Some(server_config)))
         .map_err(|e| eyre!("HTTP/3 endpoint bind on {addr}: {e}"))?;
     let port = endpoint
         .local_addr()
@@ -68,6 +74,10 @@ pub async fn run_h3_server(
             }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
+                if !cfg.allow.permits(incoming.remote_address().ip()) {
+                    incoming.refuse();
+                    continue;
+                }
                 let cfg = cfg.clone();
                 tokio::spawn(async move {
                     if let Err(e) = handle_connection(incoming, cfg).await {
@@ -78,8 +88,7 @@ pub async fn run_h3_server(
         }
     }
 
-    endpoint.close(0u32.into(), b"shutdown");
-    endpoint.wait_idle().await;
+    close_endpoint(&endpoint, b"shutdown").await;
     Ok(())
 }
 
@@ -145,14 +154,15 @@ async fn handle_request(
             }
         }
         (&Method::POST, "/upload") => {
-            let mut total: u64 = 0;
+            let started = std::time::Instant::now();
+            let mut series = ArrivalSeries::default();
             while let Some(buf) = stream
                 .recv_data()
                 .await
                 .map_err(|e| eyre!("recv data: {e}"))?
             {
-                total += buf.remaining() as u64;
-                if total > cfg.max_upload_size as u64 {
+                series.record(started.elapsed(), buf.remaining() as u64);
+                if series.total_bytes() > cfg.max_upload_size as u64 {
                     break;
                 }
             }
@@ -164,7 +174,7 @@ async fn handle_request(
                 .await
                 .map_err(|e| eyre!("send response: {e}"))?;
             stream
-                .send_data(Bytes::from(total.to_string()))
+                .send_data(Bytes::from(serde_json::to_vec(&series)?))
                 .await
                 .map_err(|e| eyre!("send data: {e}"))?;
         }

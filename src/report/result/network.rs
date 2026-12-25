@@ -145,9 +145,14 @@ impl NetworkTestResult {
         }
     }
 
-    /// MTU used to estimate segment count from payload size.
-    pub fn wire_mtu(&self) -> usize {
-        STANDARD_MTU
+    /// Payload bytes carried per packet, for the wire-rate estimate.
+    /// `size` is the test's payload size, which for UDP is the datagram.
+    fn payload_per_packet(&self, size: usize) -> usize {
+        let full = STANDARD_MTU - self.wire_overhead_per_segment();
+        match self.protocol {
+            NetworkProtocol::Udp => size.min(full),
+            _ => full,
+        }
     }
 
     /// Bufferbloat snapshot: idle-vs-loaded median and p99 RTT. `Some` only
@@ -201,9 +206,12 @@ impl NetworkTestResult {
     /// Format a one-line wire-rate annotation that the renderer can append
     /// after each per-payload throughput block when accounting is set to
     /// Wire (or as a footnote in Goodput mode).
-    fn render_wire_rate_line(&self, result: &ThroughputResult) -> String {
+    fn render_wire_rate_line(&self, size: usize, result: &ThroughputResult) -> String {
         use humansize::{BaseUnit, DECIMAL, format_size_i};
-        let bps = result.avg_throughput_wire_bps(self.wire_overhead_per_segment(), self.wire_mtu());
+        let bps = result.avg_throughput_wire_bps(
+            self.wire_overhead_per_segment(),
+            self.payload_per_packet(size),
+        );
         format!(
             "    Wire-rate (est): {}",
             format_size_i(bps, DECIMAL.base_unit(BaseUnit::Bit).suffix("/s"))
@@ -314,16 +322,16 @@ impl Display for NetworkTestResult {
                 for line in result_str.lines() {
                     writeln!(f, "    {line}")?;
                 }
-                if matches!(self.protocol, NetworkProtocol::Http) {
+                if let Some(rps) = result.requests_per_second() {
                     writeln!(
                         f,
                         "    {}: {}",
                         "Requests/sec".bright_green().bold(),
-                        format!("{:.1}", result.requests_per_second()).magenta()
+                        format!("{:.1}", rps).magenta()
                     )?;
                 }
                 if matches!(self.accounting, ThroughputAccounting::Wire) {
-                    writeln!(f, "{}", self.render_wire_rate_line(result))?;
+                    writeln!(f, "{}", self.render_wire_rate_line(*size, result))?;
                 }
             }
         }
@@ -349,16 +357,16 @@ impl Display for NetworkTestResult {
                 for line in result_str.lines() {
                     writeln!(f, "    {line}")?;
                 }
-                if matches!(self.protocol, NetworkProtocol::Http) {
+                if let Some(rps) = result.requests_per_second() {
                     writeln!(
                         f,
                         "    {}: {}",
                         "Requests/sec".bright_green().bold(),
-                        format!("{:.1}", result.requests_per_second()).magenta()
+                        format!("{:.1}", rps).magenta()
                     )?;
                 }
                 if matches!(self.accounting, ThroughputAccounting::Wire) {
-                    writeln!(f, "{}", self.render_wire_rate_line(result))?;
+                    writeln!(f, "{}", self.render_wire_rate_line(*size, result))?;
                 }
             }
         }

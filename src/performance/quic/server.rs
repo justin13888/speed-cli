@@ -12,9 +12,13 @@ use quinn::{RecvStream, SendStream};
 use tokio_util::sync::CancellationToken;
 
 use crate::CongestionAlgorithm;
-use crate::performance::handshake::server_hello_io;
+use crate::performance::engine::{Arrivals, SessionStore};
+use crate::performance::handshake::{read_session, server_hello_io, server_report_io};
 use crate::performance::http::payload::chunk_of;
-use crate::performance::quic::{QUIC_RAW_ALPN, quic_transport_config};
+use crate::performance::quic::{
+    QUIC_RAW_ALPN, close_endpoint, quic_endpoint, quic_transport_config,
+};
+use crate::utils::allow::AllowList;
 use crate::utils::tls::TlsMaterial;
 
 /// Configuration for the raw-QUIC server.
@@ -27,6 +31,8 @@ pub struct QuicServerConfig {
     /// listener per algorithm; clients choose by dialing the matching
     /// advertised port.
     pub congestion: CongestionAlgorithm,
+    /// Clients to accept.
+    pub allow: AllowList,
 }
 
 /// Bind a QUIC endpoint for the raw-QUIC test on `addr` (port `0` =>
@@ -37,7 +43,9 @@ pub fn bind_quic(addr: SocketAddr, cfg: &QuicServerConfig) -> Result<(quinn::End
         .map_err(|e| eyre!("raw-QUIC crypto config: {e}"))?;
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic));
     server_config.transport_config(quic_transport_config(cfg.congestion));
-    let endpoint = quinn::Endpoint::server(server_config, addr)
+    let endpoint = std::net::UdpSocket::bind(addr)
+        .map_err(eyre::Report::from)
+        .and_then(|socket| quic_endpoint(socket, Some(server_config)))
         .map_err(|e| eyre!("raw-QUIC endpoint bind on {addr}: {e}"))?;
     let port = endpoint
         .local_addr()
@@ -54,6 +62,7 @@ pub async fn run_quic_server(
     cancel: CancellationToken,
 ) -> Result<()> {
     let cfg = Arc::new(cfg);
+    let sessions = SessionStore::default();
     tracing::info!("raw-QUIC server listening on {}", endpoint.local_addr()?);
 
     loop {
@@ -64,10 +73,15 @@ pub async fn run_quic_server(
             }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
+                if !cfg.allow.permits(incoming.remote_address().ip()) {
+                    incoming.refuse();
+                    continue;
+                }
                 let cfg = cfg.clone();
                 let cancel = cancel.clone();
+                let sessions = sessions.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_connection(incoming, cfg, cancel).await {
+                    if let Err(e) = handle_connection(incoming, cfg, sessions, cancel).await {
                         tracing::debug!("raw-QUIC connection ended: {e}");
                     }
                 });
@@ -75,14 +89,14 @@ pub async fn run_quic_server(
         }
     }
 
-    endpoint.close(0u32.into(), b"shutdown");
-    endpoint.wait_idle().await;
+    close_endpoint(&endpoint, b"shutdown").await;
     Ok(())
 }
 
 async fn handle_connection(
     incoming: quinn::Incoming,
     cfg: Arc<QuicServerConfig>,
+    sessions: SessionStore,
     cancel: CancellationToken,
 ) -> Result<()> {
     let conn = incoming.await.map_err(|e| eyre!("QUIC handshake: {e}"))?;
@@ -96,8 +110,9 @@ async fn handle_connection(
                 match accepted {
                     Ok((send, recv)) => {
                         let cfg = cfg.clone();
+                        let sessions = sessions.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_stream(send, recv, peer, cfg).await {
+                            if let Err(e) = handle_stream(send, recv, peer, cfg, sessions).await {
                                 tracing::debug!("raw-QUIC stream ended: {e}");
                             }
                         });
@@ -116,6 +131,7 @@ async fn handle_stream(
     mut recv: RecvStream,
     peer: SocketAddr,
     cfg: Arc<QuicServerConfig>,
+    sessions: SessionStore,
 ) -> Result<()> {
     let mut cmd = [0u8; 1];
     recv.read_exact(&mut cmd)
@@ -123,9 +139,20 @@ async fn handle_stream(
         .map_err(|e| eyre!("read command byte: {e}"))?;
 
     match cmd[0] {
-        b'U' => handle_upload(&mut recv).await,
+        b'U' => {
+            let arrivals = sessions.begin(read_session(&mut recv).await?);
+            handle_upload(&mut recv, &arrivals).await
+        }
         b'D' => handle_download(&mut send, cfg.buffer_size).await,
-        b'F' => handle_full_duplex(&mut send, &mut recv, cfg.buffer_size).await,
+        b'F' => {
+            let arrivals = sessions.begin(read_session(&mut recv).await?);
+            handle_full_duplex(&mut send, &mut recv, cfg.buffer_size, &arrivals).await
+        }
+        b'R' => {
+            server_report_io(&mut recv, &mut send, &sessions).await?;
+            let _ = send.finish();
+            Ok(())
+        }
         b'P' => handle_ping(&mut send, &mut recv).await,
         b'H' => {
             server_hello_io(&mut recv, &mut send, peer).await?;
@@ -137,13 +164,15 @@ async fn handle_stream(
 }
 
 /// Upload: drain the receive stream until the client finishes it.
-async fn handle_upload(recv: &mut RecvStream) -> Result<()> {
+async fn handle_upload(recv: &mut RecvStream, arrivals: &Arrivals) -> Result<()> {
     let mut buf = vec![0u8; 131_072];
-    while let Some(_n) = recv
+    while let Some(n) = recv
         .read(&mut buf)
         .await
         .map_err(|e| eyre!("upload read: {e}"))?
-    {}
+    {
+        arrivals.record(n as u64);
+    }
     Ok(())
 }
 
@@ -163,6 +192,7 @@ async fn handle_full_duplex(
     send: &mut SendStream,
     recv: &mut RecvStream,
     buffer_size: usize,
+    arrivals: &Arrivals,
 ) -> Result<()> {
     let chunk = chunk_of(buffer_size.max(1));
     let write_fut = async {
@@ -174,7 +204,9 @@ async fn handle_full_duplex(
     };
     let read_fut = async {
         let mut buf = vec![0u8; 131_072];
-        while let Ok(Some(_)) = recv.read(&mut buf).await {}
+        while let Ok(Some(n)) = recv.read(&mut buf).await {
+            arrivals.record(n as u64);
+        }
     };
     tokio::join!(write_fut, read_fut);
     Ok(())

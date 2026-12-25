@@ -5,7 +5,15 @@ name: release-binaries
 #   - `release: published` — a Release created in the UI (or by a PAT/App token).
 #   - `workflow_call` — release-plz.yml calls this right after it cuts a release,
 #     because a Release created with GITHUB_TOKEN doesn't fire `release: published`.
+# On pull requests that could break a build it runs as a rehearsal: every target
+# is built, packaged and tried out, and nothing is uploaded.
 on:
+  pull_request:
+    paths:
+      - .github/workflows/release-binaries.yml
+      - Cargo.toml
+      - Cargo.lock
+      - build.rs
   release:
     types: [published]
   workflow_call:
@@ -24,16 +32,21 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      # Native targets only. HTTP/3 + aws-lc-rs make musl / cross targets
-      # fragile; add aarch64-linux / musl once they are confirmed to build.
+      # Native builds only: aws-lc-rs compiles C, which makes cross builds fragile.
+      # The musl binaries are fully static, so they run on any Linux regardless
+      # of its glibc version.
       matrix:
         include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
           - target: aarch64-apple-darwin
             os: macos-latest
           - target: x86_64-apple-darwin
-            os: macos-13
+            os: macos-15-intel
           - target: x86_64-pc-windows-msvc
             os: windows-latest
     steps:
@@ -50,17 +63,45 @@ jobs:
       - name: Install NASM (Windows)
         if: runner.os == 'Windows'
         uses: ilammy/setup-nasm@v1
+      # The upload action runs in Git Bash, whose coreutils `link` would be
+      # picked over MSVC's linker of the same name.
+      - name: Unshadow the MSVC linker (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: rm /usr/bin/link.exe
+      - name: Install the musl toolchain
+        if: endsWith(matrix.target, '-musl')
+        run: sudo apt-get update -q && sudo apt-get install -qy musl-tools
       - uses: taiki-e/upload-rust-binary-action@v1
+        id: package
         with:
           bin: speed-cli
           target: ${{ matrix.target }}
+          # Every build is native; the default for musl is `cross`, which has no
+          # ARM host support.
+          build-tool: cargo
           tar: unix
           zip: windows
           checksum: sha256
           # Upload to this tag's Release regardless of which event triggered us.
-          ref: refs/tags/${{ inputs.tag || github.event.release.tag_name }}
+          ref: refs/tags/${{ inputs.tag || github.event.release.tag_name || 'dry-run' }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          dry-run: ${{ github.event_name == 'pull_request' }}
+          dry-run-intended: ${{ github.event_name == 'pull_request' }}
+      # Follow the README's install steps on a 2014 distro, as an ordinary user.
+      - name: Try the archive on CentOS 7
+        if: endsWith(matrix.target, '-musl')
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARCHIVE: speed-cli-${{ matrix.target }}
+        run: |
+          ls -l "$ARCHIVE".*
+          sha256sum -c "$ARCHIVE.sha256"
+          mkdir smoke && tar xzf "$ARCHIVE.tar.gz" -C smoke
+          docker run --rm --user 1000:1000 -v "$PWD/smoke:/smoke:ro" centos:7 sh -ec '
+            /smoke/speed-cli -q server --all -b 127.0.0.1 >/dev/null &
+            sleep 2
+            cd /tmp && /smoke/speed-cli --color never suite -s 127.0.0.1 -d 2 -c 2 | tee out
+            ! grep -i "skipped" out'
 
   # Once binaries are uploaded, bump the formula in the external Homebrew tap.
   # This no-ops cleanly until the maintainer provisions the HOMEBREW_TAP_TOKEN
@@ -69,6 +110,7 @@ jobs:
   bump-homebrew:
     name: Bump Homebrew tap
     needs: upload
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       # secrets can't be used in a job-level `if:`, so gate on a step output.

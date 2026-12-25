@@ -1,21 +1,49 @@
 # speed-cli
 
-This tool provides **comprehensive network performance measurements** across **TCP, UDP, and HTTP** protocols. Built with Rust, the test suite optimizes for **maximum throughput** to measure the network's available bandwidth.
+**Verify that the path between two machines you control delivers the speed you expect, for the protocols your applications use.**
 
-## Why Another Network Testing Tool?
+Think iperf3 for the application layer. You run speed-cli on both ends, and one command measures raw TCP, UDP, raw QUIC, HTTP/1.1, h2c, HTTP/2 and HTTP/3 over the same path, so you can see not just what the link carries but what each protocol gets out of it.
 
-It's difficult to have one tool that tests your network conditions between two devices in a way that is representative of real-world traffic. Most tools focus and excel at specific aspects (e.g. iperf3 with TCP/UDP, speed test cools for HTTP throughput/latency). However, applications use a mixture of protocols with various characteristics. This tool is a framework to create synthetic but realistic network loads between any two devices, on any platform using [Rust](https://www.rust-lang.org/).
+## When to use it
+
+| Question | Tool |
+|---|---|
+| Is the path between my two hosts (VPN, tunnel, cloud link) as fast as it should be, and for which protocols? | **speed-cli** |
+| What is the raw TCP/UDP capacity of a link? | [iperf3](https://github.com/esnet/iperf) is the reference; speed-cli agrees with it within 5% ([how that is checked](docs/VALIDATION.md)) |
+| How fast is my internet connection to someone else's server? | speedtest.net, fast.com |
+| How many requests can my web server handle? | wrk, h2load, oha |
+
+## Can I trust the numbers?
+
+Every protocol and direction is tested in CI against links whose capacity is set by construction, and compared with iperf3. Throughput is counted **where data arrives**, not where it was handed to a socket. [docs/VALIDATION.md](docs/VALIDATION.md) has the method, the results, and how to check it on your own machine or path.
 
 ## Features
 
-- **Multi-protocol support**: TCP, UDP, raw QUIC, HTTP/1.1, HTTP/2, h2c, HTTP/3
-- **High-performance**: Built with Rust, optimized for high throughput and efficient resource usage
-- **Comprehensive metrics**: throughput (goodput/wire), latency percentiles, jitter, packet loss
-- **WiFi / latency-under-load stress test**: probes latency while saturating the link, detects spikes, and graphs latency over time (terminal + HTML)
-- **Exporting**: CBOR for re-importable data; HTML for self-contained rendered reports
-- **Cross-platform**: Optimized for popular platforms (Linux, macOS, Windows) and architectures (x86_64, ARM)
+- **Seven protocols, one handshake**: TCP, UDP, raw QUIC, HTTP/1.1, h2c, HTTP/2, HTTP/3
+- **A verdict**: `--expect-down 500 --repeat 5` says pass, fail or too noisy to tell, with an exit code for scripts
+- **Choose the path**: `--interface wg0` or `--bind <ip>` picks the interface or source address
+- **More than throughput**: latency percentiles, jitter, packet loss, and latency under load (bufferbloat)
+- **Reports**: self-contained HTML, or CBOR you can re-open later
+- **No root needed**: one binary, ports above 1024, on Linux, macOS and Windows
 
 ## Installation
+
+### Prebuilt binary (no root, no toolchain)
+
+One static file that runs on any Linux distribution. Install it on **both** machines (use `aarch64` for ARM):
+
+```sh
+mkdir -p ~/.local/bin && cd "$(mktemp -d)"
+name=speed-cli-x86_64-unknown-linux-musl
+base=https://github.com/justin13888/speed-cli/releases/latest/download
+curl -fLO "$base/$name.tar.gz" -fLO "$base/$name.sha256"
+sha256sum -c "$name.sha256" && tar xzf "$name.tar.gz" -C ~/.local/bin
+~/.local/bin/speed-cli --version
+```
+
+If `/home` is mounted `noexec`, extract to any directory that isn't. To install on a host without internet access, download elsewhere and copy the file over with `scp`.
+
+macOS tarballs and Windows zips are on the [latest release](https://github.com/justin13888/speed-cli/releases/latest) too.
 
 ### Homebrew (macOS / Linux)
 
@@ -23,54 +51,53 @@ It's difficult to have one tool that tests your network conditions between two d
 brew install justin13888/tap/speed-cli
 ```
 
-### crates.io (`cargo install`)
+### Cargo
 
-Requires a Rust toolchain (install via [rustup](https://rustup.rs/)).
+Needs a Rust toolchain ([rustup](https://rustup.rs/)) and CMake.
 
 ```sh
-RUSTFLAGS="--cfg reqwest_unstable" cargo install speed-cli
+cargo install speed-cli
 ```
 
-> The `RUSTFLAGS` is required and not optional: speed-cli enables reqwest's
-> HTTP/3 client, which reqwest gates behind the `reqwest_unstable` cfg. Without
-> it the build fails fast with a message telling you to set exactly this flag.
-> (When building from a clone the repo's `.cargo/config.toml` sets it for you —
-> see [From source](#from-source) — but `cargo install` doesn't read that file.)
-
-> Builds use [mimalloc](https://github.com/microsoft/mimalloc) as the global
-> allocator by default (a `mimalloc` cargo feature). Add
-> `--no-default-features` to any `cargo install`/`cargo build` to use the
-> system allocator instead — see [docs/PROFILING.md](docs/PROFILING.md) for
-> the allocator A/B methodology.
-
-### Prebuilt binaries
-
-No toolchain needed. Download a binary for your platform from the
-[latest release](https://github.com/justin13888/speed-cli/releases/latest) —
-Linux/macOS tarballs and Windows zips, each with a SHA-256 checksum. Extract it
-and put `speed-cli` on your `PATH`.
+Builds use [mimalloc](https://github.com/microsoft/mimalloc) by default; add `--no-default-features` for the system allocator (see [docs/PROFILING.md](docs/PROFILING.md)).
 
 ### From source
 
-```bash
-# Prerequisite: Rust installed via rustup (https://rustup.rs/).
-# Cloning and building from the repo picks up .cargo/config.toml automatically,
-# so no RUSTFLAGS is needed here:
+```sh
 git clone https://github.com/justin13888/speed-cli
 cd speed-cli
 cargo install --path .
-
-# Installing straight from git does NOT read that config, so set the cfg yourself:
-RUSTFLAGS="--cfg reqwest_unstable" cargo install --git https://github.com/justin13888/speed-cli
 ```
 
-The binary name is `speed-cli`. Note, for the HTTPS server, you may provide your own TLS certificate and key files via `--cert` and `--key`, or else a dummy cert will be used. A convenience script `./gen-cert.sh` is provided to generate self-signed certificates for testing purposes. This is not suitable for production use.
+### TLS
 
-> Note on HTTPS measurements: the client always skips TLS certificate validation (`danger_accept_invalid_certs`) so that self-signed test servers work out of the box. Reported HTTPS throughput and latency therefore exclude the cost of certificate-chain verification, OCSP, and revocation checks. If you need numbers that reflect production TLS overhead, validate against a real cert with another tool.
+The HTTPS, HTTP/3 and QUIC listeners generate a self-signed certificate unless you pass `--cert` and `--key` (`./gen-cert.sh` makes a pair for testing). The client never validates certificates, so self-signed servers just work, and the numbers exclude the cost of chain validation.
+
+## Verify a path
+
+On the server, listen on the address of the network under test and admit only the other machine:
+
+```sh
+speed-cli server --all -b 10.8.0.1 --allow 10.8.0.2
+```
+
+On the client, say what you expect in Mbps (download is server to client):
+
+```sh
+speed-cli client -p tcp -s 10.8.0.1 -c 4 --repeat 5 --expect-down 500 --expect-up 100
+speed-cli suite -s 10.8.0.1 -e path.html     # every protocol, one report
+```
+
+| Exit code | Meaning |
+|---|---|
+| 0 | At least three quarters of the runs reached the expectation, less `--tolerance` (default 10%) |
+| 2 | At most a quarter did: the path is slower than expected |
+| 3 | In between: too noisy to say, so repeat more or run longer |
+| 1 | The test couldn't run, or the command line was wrong |
+
+[docs/WIREGUARD.md](docs/WIREGUARD.md) walks through a WireGuard tunnel to a public server, firewalls included.
 
 ## Quick Start
-
-Note: If you're using HTTPS server, ensure you have `cert.pem` and `key.pem` files in the current directory or specify them with `--cert` and `--key` flags.
 
 The server publishes a single JSON **control endpoint** (default port
 `9000`). Every enabled protocol binds its own OS-assigned ephemeral
@@ -83,7 +110,8 @@ port is the only port you normally choose.
 speed-cli server --all                                 # all protocols
 speed-cli server --protocol tcp --protocol udp         # selected protocols only
 speed-cli server --all --control-port 9100             # pick a different control port
-speed-cli server --all -b 192.168.1.100                # bind a specific interface
+speed-cli server --all -b 192.168.1.100                # listen on one address only
+speed-cli server --all --allow 10.0.0.0/8              # admit only these clients
 
 # Run a single-protocol client test (only --server + --control-port needed)
 speed-cli client --protocol tcp   -s <server-ip>       # raw TCP
@@ -104,6 +132,10 @@ speed-cli client --protocol http1 -s 192.168.1.100 -d 60 -c 4 -e results.cbor
 speed-cli suite -s <server-ip>
 speed-cli suite -s <server-ip> --control-port 9100 -e suite.cbor
 speed-cli suite -s <server-ip> -e suite.html           # rendered HTML report
+
+# Choose which interface or source address the client uses
+speed-cli client --protocol tcp -s <server-ip> --interface wg0   # Linux
+speed-cli client --protocol tcp -s <server-ip> --bind 10.8.0.2
 
 # QUIC/HTTP3 with BBR congestion control (both directions; default is CUBIC)
 speed-cli client --protocol quic  -s <server-ip> --congestion bbr
@@ -202,7 +234,7 @@ When running server with HTTP, the following endpoints are available:
 
 ### UDP Test Implementation
 
-The UDP test uses a small, iperf3-u-style "blaster" protocol: a fixed-rate sender, no retransmissions, server-side counting of received / lost / out-of-order packets and RFC 3550 interarrival jitter. Use `--target-rate-mbps <N>` to pace at a specific rate, or leave it at the default `0` to saturate. Pacing uses `tokio::time::sleep` and is therefore approximate above ~100 Mbps; for higher rates either accept the bursting or shape externally with `tc fq`. A QUIC-based congestion-controlled UDP mode is on the roadmap.
+The UDP test uses a small, iperf3-u-style "blaster" protocol: a fixed-rate sender, no retransmissions, server-side counting of received / lost / out-of-order packets and RFC 3550 interarrival jitter. It sends 1200-byte payloads at 100 Mbps unless told otherwise with `--sizes` and `--target-rate-mbps <N>` (`0` saturates). It has no congestion control, so it will push other traffic aside on a busy link. Packets go out in bursts of about 1 ms. Payloads that don't fit the path MTU are refused with a suggested size rather than silently lost. A QUIC-based congestion-controlled UDP mode is on the roadmap.
 
 ### Congestion Control
 
@@ -216,8 +248,8 @@ design rationale.
 
 ## Roadmap
 
-Planned work and deliberately-deferred decisions (io_uring, kTLS, musl
-targets, TCP BBR, …) live in [ROADMAP.md](ROADMAP.md), with rationale.
+Planned work and deliberately-deferred decisions (io_uring, kTLS,
+TCP BBR, …) live in [ROADMAP.md](ROADMAP.md), with rationale.
 
 ## Development
 
@@ -230,6 +262,7 @@ mise run check                   # fmt, clippy -D warnings, typos, unused-deps
 mise run test                    # nextest + doctests
 mise run bench                   # criterion benchmarks
 mise run bench-loopback          # sustained loopback suite run (A/B harness)
+mise run validate                # check accuracy on shaped links (Linux, needs tc)
 ```
 
 For profiling (flamegraphs) and benchmarking methodology, see
@@ -237,14 +270,7 @@ For profiling (flamegraphs) and benchmarking methodology, see
 
 ## Contributing
 
-Contributions are welcome! This tool aims to be the most comprehensive network testing suite available. Areas for improvement:
-
-- Improve internal overhead of HTTP tests (e.g. to test against 25+ Gbps links)
-- Additional protocol support (QUIC, HTTP/3, SFTP, SMB)
-- More advanced topology analysis
-- Real-time monitoring capabilities
-- Web interface for results visualization
-- Integration with network monitoring systems
+Contributions are welcome. The most useful ones make a result more trustworthy: a path where speed-cli and iperf3 disagree, or a case for `scripts/validate_shaped.py` that it gets wrong.
 
 ## License
 

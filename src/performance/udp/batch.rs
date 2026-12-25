@@ -22,13 +22,6 @@ use quinn_udp::{RecvMeta, Transmit, UdpSockRef, UdpSocketState};
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
 
-/// Largest single-datagram wire size we will hand to GSO: a 1500-byte
-/// Ethernet MTU minus the 28-byte IPv4 + UDP headers. Datagrams at or below
-/// this never need fragmentation, so the don't-fragment bit `quinn-udp` sets
-/// is harmless. Anything larger stays on the plain, fragmentation-capable
-/// path.
-pub const MAX_OFFLOAD_DATAGRAM: usize = 1500 - 28;
-
 /// Hard cap on segments coalesced into one GSO send, independent of what the
 /// kernel advertises. Keeps the staging buffer bounded.
 const MAX_BATCH_SEGMENTS: usize = 64;

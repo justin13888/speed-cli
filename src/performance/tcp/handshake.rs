@@ -18,6 +18,7 @@ use tokio::time::timeout;
 
 use crate::performance::handshake::{HELLO_TIMEOUT, client_hello_io, server_hello_io};
 use crate::report::PeerIdentity;
+use crate::utils::net::{LocalBind, connect_tcp};
 
 pub use crate::performance::handshake::ClientHelloResult;
 
@@ -25,8 +26,12 @@ pub use crate::performance::handshake::ClientHelloResult;
 /// Returns `None` on any failure (timeout, malformed, server doesn't
 /// speak `'H'`); the caller should record `RemoteView::default()` and
 /// move on.
-pub async fn client_hello(addr: &str, identity: &PeerIdentity) -> Option<ClientHelloResult> {
-    let stream = TcpStream::connect(addr).await.ok()?;
+pub async fn client_hello(
+    addr: &str,
+    identity: &PeerIdentity,
+    local: &LocalBind,
+) -> Option<ClientHelloResult> {
+    let stream = connect_tcp(addr, None, local).await.ok()?;
     match timeout(HELLO_TIMEOUT, client_hello_inner(stream, identity)).await {
         Ok(Ok(r)) => Some(r),
         _ => None,

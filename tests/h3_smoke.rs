@@ -22,6 +22,7 @@ async fn roundtrip(congestion: CongestionAlgorithm) -> Result<()> {
         max_upload_size: 8 * 1024 * 1024,
         tls: TlsMaterial::self_signed()?,
         congestion,
+        allow: Default::default(),
     };
     let (endpoint, port) = bind_h3("127.0.0.1:0".parse().unwrap(), &cfg)?;
 

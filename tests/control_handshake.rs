@@ -36,6 +36,7 @@ async fn serve(manifest: ServerManifest) -> Result<(u16, CancellationToken)> {
             ControlServerConfig {
                 bind_addr: format!("127.0.0.1:{port}").parse().unwrap(),
                 manifest: Arc::new(manifest),
+                allow: Default::default(),
             },
             server_cancel,
         )
@@ -54,7 +55,7 @@ async fn handshake_accepts_compatible_manifest() -> Result<()> {
     )]);
     let (port, cancel) = serve(manifest).await?;
 
-    let handshake = perform_handshake("127.0.0.1", port).await?;
+    let handshake = perform_handshake("127.0.0.1", port, &Default::default()).await?;
     assert_eq!(handshake.manifest.protocol_version, PROTOCOL_VERSION);
     let (host, listener_port) = handshake.endpoint(TestTransport::TcpRaw)?;
     assert_eq!(host, "127.0.0.1");
@@ -78,7 +79,7 @@ async fn manifest_advertises_cubic_and_bbr_quic_listeners() -> Result<()> {
     ]);
     let (port, cancel) = serve(manifest).await?;
 
-    let handshake = perform_handshake("127.0.0.1", port).await?;
+    let handshake = perform_handshake("127.0.0.1", port, &Default::default()).await?;
     let (_, cubic_port) =
         handshake.endpoint_with(TestTransport::QuicRaw, CongestionAlgorithm::Cubic)?;
     let (_, bbr_port) =
@@ -118,7 +119,7 @@ async fn bbr_endpoint_missing_is_a_clear_error() -> Result<()> {
     )]);
     let (port, cancel) = serve(manifest).await?;
 
-    let handshake = perform_handshake("127.0.0.1", port).await?;
+    let handshake = perform_handshake("127.0.0.1", port, &Default::default()).await?;
     let err = handshake
         .endpoint_with(TestTransport::QuicRaw, CongestionAlgorithm::Bbr)
         .expect_err("bbr lookup against a cubic-only manifest must fail");
@@ -141,7 +142,7 @@ async fn handshake_rejects_incompatible_protocol_version() -> Result<()> {
     };
     let (port, cancel) = serve(manifest).await?;
 
-    let err = perform_handshake("127.0.0.1", port)
+    let err = perform_handshake("127.0.0.1", port, &Default::default())
         .await
         .expect_err("handshake must reject a mismatched protocol_version");
     // Assert it rejected *because of* the version, not some incidental error.

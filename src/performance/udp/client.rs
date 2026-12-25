@@ -8,44 +8,40 @@
 //! - **Upload**: send to the server at the target rate, then ask for a
 //!   REPORT to see how many packets actually arrived.
 //!
-//! Pacing uses `tokio::time::sleep`, which has roughly 1 ms
-//! resolution. That caps the achievable target rate at a few hundred
-//! Mbps before pacing starts to bunch packets. Throughput runs fan out
-//! across `parallel_streams` independent sockets (each a separate server
-//! session); the target rate is split evenly across them, so more streams
-//! raise the aggregate ceiling that pacing granularity would otherwise
-//! impose on one socket. For higher rates still, set
-//! `target_rate_bps = 0` ("saturate") and let the kernel + scheduler
-//! decide.
+//! Throughput runs fan out across `parallel_streams` independent sockets (each
+//! a separate server session) with the target rate split evenly across them.
+//! See [`super::pacer`] for how the rate is held; `target_rate_bps = 0`
+//! ("saturate") lets the kernel + scheduler decide.
 
-use bytes::Bytes;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
 use chrono::Utc;
 use colored::Colorize as _;
 use eyre::{Result, eyre};
-use rand::RngCore;
-use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use futures::future::join_all;
 use tokio::net::UdpSocket;
-use tokio::time::{sleep, timeout};
-use tracing::{debug, trace};
+use tokio::time::{sleep, timeout, timeout_at};
+use tracing::trace;
 
-use super::batch::{BatchIo, MAX_OFFLOAD_DATAGRAM, split_datagrams};
+use super::batch::{BatchIo, split_datagrams};
+use super::pacer::Pacer;
 use super::protocol::{
-    BlasterPacket, DATA_HEADER_LEN, DataBatchWriter, DataPacketWriter, Mode, ReceiveStats, now_us,
+    BlasterPacket, DATA_HEADER_LEN, DataBatchWriter, Mode, ReceiveStats, now_us,
 };
 use super::tune_socket_buffers;
 use crate::{
     TestType,
     performance::engine::{
-        LatencyStatsCollector, ProgressBarType, ThroughputStatsCollector, create_progress_bar,
-        measurement_duration_us, offset_us, sample_is_warmup,
+        ArrivalSeries, LatencyStatsCollector, ProgressBarType, StreamOutput, StreamRecorder,
+        ThroughputStatsCollector, collect_streams, create_progress_bar, offset_us, random_payload,
     },
     report::{
         ConnectionError, LatencyMeasurement, LatencyResult, NetworkTestResult, PeerIdentity,
-        Sample, StreamSamples, TestReport, ThroughputResult, UdpRunStats, UdpStatsSide,
-        UdpTestConfig,
+        TestReport, ThroughputResult, UdpRunStats, UdpStatsSide, UdpTestConfig,
     },
     utils::format::format_bytes,
+    utils::net::{LocalBind, host_port},
 };
 
 /// Probe cadence for the latency-under-load stress test (~200 Hz). Tight enough
@@ -63,7 +59,7 @@ fn baseline_duration(total: Duration) -> Duration {
 }
 
 pub async fn run_udp_client(config: UdpTestConfig) -> Result<TestReport> {
-    let server_addr = format!("{}:{}", config.server, config.port);
+    let server_addr = host_port(&config.server, config.port);
     tracing::info!(
         "{}",
         format!("Starting UDP test to server {}...", server_addr.cyan())
@@ -71,55 +67,70 @@ pub async fn run_udp_client(config: UdpTestConfig) -> Result<TestReport> {
             .bold()
     );
 
-    // Pre-flight: PING/PONG with a 1s timeout. Capture the socket's
-    // local and remote addresses for the report's peers section, then
-    // run the identity handshake on the same socket so the report can
-    // record the peer's view of us.
+    let local = &config.local;
+    let server = local.resolve(&server_addr).await?[0];
+
+    // Pre-flight: check the server answers at all, and capture the socket's
+    // addresses and the peer's view of us for the report.
     let (preflight_local, preflight_peer, server_hello) = {
-        let socket = UdpSocket::bind("0.0.0.0:0").await?;
-        socket.connect(&server_addr).await?;
-        let local_addr = socket.local_addr().ok();
-        let peer_addr = socket.peer_addr().ok();
-        let p = BlasterPacket::Ping {
-            send_ts_us: now_us(),
-        };
-        socket.send(&p.encode_to_vec(None)).await?;
+        let socket = socket_for(server, local)?;
+        socket.connect(server).await?;
         let mut buf = vec![0u8; 4096];
-        match timeout(Duration::from_secs(1), socket.recv(&mut buf)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                return Err(eyre!(
-                    "UDP pre-flight recv from {} failed: {}",
-                    server_addr,
-                    e
-                ));
-            }
-            Err(_) => {
-                return Err(eyre!(
-                    "UDP pre-flight: no response from {} within 1s",
-                    server_addr
-                ));
+        let mut answered = false;
+        for _ in 0..PROBE_ATTEMPTS {
+            let ping = BlasterPacket::Ping {
+                send_ts_us: now_us(),
+            };
+            socket.send(&ping.encode_to_vec(None)).await?;
+            match timeout(PROBE_TIMEOUT, socket.recv(&mut buf)).await {
+                Ok(Ok(_)) => {
+                    answered = true;
+                    break;
+                }
+                Ok(Err(e)) => return Err(eyre!("UDP pre-flight to {server_addr} failed: {e}")),
+                Err(_) => {}
             }
         }
-
-        // Identity handshake. Best-effort: any failure leaves the
-        // server side of `peers` empty, but the test still runs.
+        if !answered {
+            return Err(eyre!(
+                "UDP pre-flight: no response from {server_addr}. Is UDP blocked by a firewall?"
+            ));
+        }
+        // Best-effort: any failure leaves the server side of `peers` empty,
+        // but the test still runs.
         let server_hello = run_udp_hello(&socket).await;
-
-        (local_addr, peer_addr, server_hello)
+        (
+            socket.local_addr().ok(),
+            socket.peer_addr().ok(),
+            server_hello,
+        )
     };
+    if !matches!(config.test_type, TestType::LatencyOnly) {
+        check_path_mtu(server, local, config.payload_sizes.iter().copied()).await?;
+    }
 
     let start_time = Utc::now();
     let mut result = NetworkTestResult::new_udp().with_accounting(config.accounting);
     let duration = Duration::from_secs(config.duration);
     let warmup = config.warmup;
-    let target_rate = config.target_rate_bps;
     let socket_buffer = config.socket_buffer.unwrap_or(super::SOCKET_BUFFER_BYTES);
+
+    let transfer = |payload_size, duration, warmup| Transfer {
+        server,
+        payload_size,
+        duration,
+        warmup,
+        target_rate_bps: config.target_rate_bps,
+        streams: config.parallel_streams.max(1),
+        socket_buffer,
+        local: local.clone(),
+    };
 
     match config.test_type {
         TestType::LatencyOnly => {
             result.latency = run_latency(
-                &server_addr,
+                server,
+                local,
                 duration,
                 warmup,
                 Duration::from_millis(100),
@@ -140,7 +151,8 @@ pub async fn run_udp_client(config: UdpTestConfig) -> Result<TestReport> {
 
             // Idle baseline first: probe at the stress cadence with no load.
             result.latency = run_latency(
-                &server_addr,
+                server,
+                local,
                 baseline,
                 Duration::ZERO,
                 STRESS_PROBE_INTERVAL,
@@ -151,130 +163,58 @@ pub async fn run_udp_client(config: UdpTestConfig) -> Result<TestReport> {
 
             // Then probe latency while saturating the link in both directions.
             // The load generators run silently so the latency bar stays legible.
+            let generator = transfer(payload, load, Duration::ZERO);
             let (loaded, dl, ul) = tokio::join!(
                 run_latency(
-                    &server_addr,
+                    server,
+                    local,
                     load,
                     Duration::ZERO,
                     STRESS_PROBE_INTERVAL,
                     socket_buffer,
                     "under load",
                 ),
-                run_download(
-                    &server_addr,
-                    payload,
-                    load,
-                    Duration::ZERO,
-                    target_rate,
-                    config.parallel_streams,
-                    socket_buffer,
-                    false
-                ),
-                run_upload(
-                    &server_addr,
-                    payload,
-                    load,
-                    Duration::ZERO,
-                    target_rate,
-                    config.parallel_streams,
-                    socket_buffer,
-                    false
-                ),
+                generator.run(Mode::Download, false),
+                generator.run(Mode::Upload, false),
             );
             result.latency_under_load = loaded?;
             result.download.insert(payload, dl?);
             result.upload.insert(payload, ul?);
         }
         TestType::Download => {
-            for sz in &config.payload_sizes {
-                result.download.insert(
-                    *sz,
-                    run_download(
-                        &server_addr,
-                        *sz,
-                        duration,
-                        warmup,
-                        target_rate,
-                        config.parallel_streams,
-                        socket_buffer,
-                        true,
-                    )
-                    .await?,
-                );
+            for &size in &config.payload_sizes {
+                let run = transfer(size, duration, warmup);
+                result
+                    .download
+                    .insert(size, run.run(Mode::Download, true).await?);
             }
         }
         TestType::Upload => {
-            for sz in &config.payload_sizes {
-                result.upload.insert(
-                    *sz,
-                    run_upload(
-                        &server_addr,
-                        *sz,
-                        duration,
-                        warmup,
-                        target_rate,
-                        config.parallel_streams,
-                        socket_buffer,
-                        true,
-                    )
-                    .await?,
-                );
+            for &size in &config.payload_sizes {
+                let run = transfer(size, duration, warmup);
+                result
+                    .upload
+                    .insert(size, run.run(Mode::Upload, true).await?);
             }
         }
         TestType::Bidirectional => {
-            for sz in &config.payload_sizes {
-                let dl = run_download(
-                    &server_addr,
-                    *sz,
-                    duration,
-                    warmup,
-                    target_rate,
-                    config.parallel_streams,
-                    socket_buffer,
-                    true,
-                )
-                .await?;
-                let ul = run_upload(
-                    &server_addr,
-                    *sz,
-                    duration,
-                    warmup,
-                    target_rate,
-                    config.parallel_streams,
-                    socket_buffer,
-                    true,
-                )
-                .await?;
-                result.download.insert(*sz, dl);
-                result.upload.insert(*sz, ul);
+            for &size in &config.payload_sizes {
+                let run = transfer(size, duration, warmup);
+                result
+                    .download
+                    .insert(size, run.run(Mode::Download, true).await?);
+                result
+                    .upload
+                    .insert(size, run.run(Mode::Upload, true).await?);
             }
         }
         TestType::Simultaneous => {
-            for sz in &config.payload_sizes {
-                let (dl, ul) = tokio::join!(
-                    run_download(
-                        &server_addr,
-                        *sz,
-                        duration,
-                        warmup,
-                        target_rate,
-                        config.parallel_streams,
-                        socket_buffer,
-                        true
-                    ),
-                    run_upload(
-                        &server_addr,
-                        *sz,
-                        duration,
-                        warmup,
-                        target_rate,
-                        config.parallel_streams,
-                        socket_buffer,
-                        true
-                    ),
-                );
-                result.download.insert(*sz, dl?);
-                result.upload.insert(*sz, ul?);
+            for &size in &config.payload_sizes {
+                let run = transfer(size, duration, warmup);
+                let (dl, ul) =
+                    tokio::join!(run.run(Mode::Download, true), run.run(Mode::Upload, true));
+                result.download.insert(size, dl?);
+                result.upload.insert(size, ul?);
             }
         }
         TestType::FullDuplex => {
@@ -328,7 +268,8 @@ async fn run_udp_hello(socket: &UdpSocket) -> Option<(PeerIdentity, std::net::So
 }
 
 async fn run_latency(
-    server_addr: &str,
+    server: SocketAddr,
+    local: &LocalBind,
     duration: Duration,
     warmup: Duration,
     probe_interval: Duration,
@@ -338,8 +279,8 @@ async fn run_latency(
     tracing::info!("Measuring UDP latency ({label}) for {duration:?}...");
     let progress_bar = create_progress_bar(ProgressBarType::Latency, duration);
 
-    let socket = UdpSocket::bind("0.0.0.0:0").await?;
-    socket.connect(server_addr).await?;
+    let socket = socket_for(server, local)?;
+    socket.connect(server).await?;
     tune_socket_buffers(&socket, socket_buffer);
 
     let start = Instant::now();
@@ -352,18 +293,27 @@ async fn run_latency(
         let probe_start = Instant::now();
         let t_start_us = offset_us(start, probe_start);
 
-        let p = BlasterPacket::Ping {
-            send_ts_us: now_us(),
+        let send_ts_us = now_us();
+        let ping = BlasterPacket::Ping { send_ts_us };
+        // Skip replies to earlier probes that arrived after their timeout, or
+        // a slow link would be credited with near-zero round trips.
+        let reply = async {
+            loop {
+                let n = socket.recv(&mut buf).await?;
+                if let Some((BlasterPacket::Pong { send_ts_us: echoed }, _)) =
+                    BlasterPacket::decode(&buf[..n])
+                    && echoed == send_ts_us
+                {
+                    return Ok::<_, std::io::Error>(());
+                }
+            }
         };
-        let m = match socket.send(&p.encode_to_vec(None)).await {
-            Ok(_) => match timeout(Duration::from_secs(1), socket.recv(&mut buf)).await {
-                Ok(Ok(n)) => match BlasterPacket::decode(&buf[..n]) {
-                    Some((BlasterPacket::Pong { .. }, _)) => LatencyMeasurement::success(
-                        t_start_us,
-                        probe_start.elapsed().as_micros() as u64,
-                    ),
-                    _ => LatencyMeasurement::dropped(t_start_us),
-                },
+        let m = match socket.send(&ping.encode_to_vec(None)).await {
+            Ok(_) => match timeout(Duration::from_secs(1), reply).await {
+                Ok(Ok(())) => LatencyMeasurement::success(
+                    t_start_us,
+                    probe_start.elapsed().as_micros() as u64,
+                ),
                 _ => LatencyMeasurement::dropped(t_start_us),
             },
             Err(e) => {
@@ -397,38 +347,103 @@ async fn run_latency(
     }))
 }
 
-/// Resolve a `host:port` string to a single socket address. The throughput
-/// sockets are left unconnected (so the GSO send path can supply an explicit
-/// destination — `sendmsg` with a destination on a *connected* socket fails
-/// with `EISCONN`), so we resolve the peer address once up front.
-async fn resolve_addr(server_addr: &str) -> Result<SocketAddr> {
-    tokio::net::lookup_host(server_addr)
-        .await?
-        .next()
-        .ok_or_else(|| eyre!("UDP: no address for {server_addr}"))
+/// Open an ephemeral socket for talking to `server`.
+///
+/// The throughput sockets stay unconnected so the GSO send path can supply an
+/// explicit destination: `sendmsg` with a destination on a *connected* socket
+/// fails with `EISCONN`.
+fn socket_for(server: SocketAddr, local: &LocalBind) -> std::io::Result<UdpSocket> {
+    UdpSocket::from_std(local.udp_socket(server)?)
 }
 
-/// Helper: send a START packet to `dest` and wait briefly for the server to be
-/// ready. The server doesn't ACK START; we just give the kernel a tick to
-/// deliver it.
-async fn send_start(
-    socket: &UdpSocket,
-    dest: SocketAddr,
-    mode: Mode,
-    target_rate_bps: u64,
-    payload_size: u32,
-    duration: Duration,
-) -> Result<()> {
-    let p = BlasterPacket::Start {
-        mode,
-        target_rate_bps,
-        payload_size,
-        duration_ms: duration.as_millis() as u64,
-    };
-    socket.send_to(&p.encode_to_vec(None), dest).await?;
-    sleep(Duration::from_millis(20)).await;
-    Ok(())
+/// IP + UDP header bytes in front of each datagram.
+fn ip_udp_header(server: SocketAddr) -> usize {
+    if server.is_ipv6() { 48 } else { 28 }
 }
+
+/// Largest datagram an ordinary 1500-byte path carries in one piece.
+fn max_unfragmented(server: SocketAddr) -> usize {
+    1500 - ip_udp_header(server)
+}
+
+/// Check that datagrams meant to travel in one piece actually fit the path.
+/// They are sent with the don't-fragment bit, so an oversized one simply
+/// vanishes, and the test would report a dead or empty link.
+async fn check_path_mtu(
+    server: SocketAddr,
+    local: &LocalBind,
+    payload_sizes: impl Iterator<Item = usize>,
+) -> Result<()> {
+    let headers = ip_udp_header(server);
+    let mut wanted = 0;
+    for size in payload_sizes {
+        let datagram = size + DATA_HEADER_LEN;
+        if datagram > max_unfragmented(server) {
+            tracing::warn!(
+                "{size} B UDP payloads exceed a 1500 B MTU and will be split into IP fragments; \
+                 losing any fragment loses the whole datagram"
+            );
+        } else {
+            wanted = wanted.max(datagram);
+        }
+    }
+    // Every IP path carries this much.
+    if wanted + headers <= 1280 {
+        return Ok(());
+    }
+
+    let socket = socket_for(server, local)?;
+    // Sets don't-fragment, exactly as the test's own sockets have it.
+    let _batch = BatchIo::new(&socket)?;
+    let sizes: Vec<usize> = (1280 - headers..wanted)
+        .step_by(4)
+        .chain([wanted])
+        .collect();
+    let mut best = 0;
+    let mut buf = [0u8; 2048];
+    for _ in 0..PROBE_ATTEMPTS {
+        for &size in sizes.iter().rev().filter(|&&size| size > best) {
+            // The pong echoes `send_ts_us`, which here names the probe.
+            let ping = BlasterPacket::Ping {
+                send_ts_us: size as u64,
+            };
+            let mut datagram = ping.encode_to_vec(None).to_vec();
+            datagram.resize(size, 0);
+            // Too big for the local interface fails right here (EMSGSIZE).
+            if let Err(e) = socket.send_to(&datagram, server).await {
+                trace!("MTU probe of {size} B: {e}");
+            }
+        }
+        let give_up = tokio::time::Instant::now() + PROBE_TIMEOUT;
+        while best < wanted
+            && let Ok(received) = timeout_at(give_up, socket.recv_from(&mut buf)).await
+        {
+            if let Ok((n, _)) = received
+                && let Some((BlasterPacket::Pong { send_ts_us }, _)) =
+                    BlasterPacket::decode(&buf[..n])
+            {
+                best = best.max(send_ts_us as usize);
+            }
+        }
+        if best >= wanted {
+            return Ok(());
+        }
+    }
+    if best == 0 {
+        return Err(eyre!("UDP path MTU check: no reply from {server}"));
+    }
+    Err(eyre!(
+        "{} B UDP payloads don't fit this path: they need an MTU of {} but it carries about {}. \
+         Use --sizes {} or smaller.",
+        wanted - DATA_HEADER_LEN,
+        wanted + headers,
+        best + headers,
+        best - DATA_HEADER_LEN,
+    ))
+}
+
+const PROBE_ATTEMPTS: usize = 3;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Split a target rate evenly across `streams` so the aggregate matches
 /// the request. `0` means "saturate" and is passed through unchanged.
@@ -458,488 +473,309 @@ fn merge_udp_stats(acc: &mut Option<UdpRunStats>, s: UdpRunStats) {
 
 /// Per-stream task output: this stream's samples plus its per-session
 /// receiver stats (`None` when the stream couldn't collect them).
-type UdpStreamOutput = (Vec<Sample>, Option<UdpRunStats>);
+type UdpStreamOutput = (StreamOutput, Option<UdpRunStats>);
 
-/// Collect the joined per-stream task results into `StreamSamples` (one
-/// per stream, indexed by spawn order) and a merged run-level
-/// [`UdpRunStats`]. A stream that errored or panicked contributes an
-/// empty `StreamSamples` so stream ids stay stable.
-fn collect_udp_streams(
-    results: Vec<Result<Result<UdpStreamOutput>, tokio::task::JoinError>>,
-    direction: &'static str,
-) -> (Vec<StreamSamples>, Option<UdpRunStats>) {
-    let mut streams = Vec::with_capacity(results.len());
-    let mut agg: Option<UdpRunStats> = None;
-    for (idx, res) in results.into_iter().enumerate() {
-        let stream_id = idx as u32;
-        match res {
-            Ok(Ok((samples, stats))) => {
-                let start_offset_us = samples.first().map(|s| s.t_start_us).unwrap_or(0);
-                streams.push(StreamSamples {
-                    stream_id,
-                    start_offset_us,
-                    samples,
-                });
-                if let Some(s) = stats {
-                    merge_udp_stats(&mut agg, s);
-                }
-            }
-            Ok(Err(e)) => {
-                tracing::warn!("UDP {direction} stream {idx} failed: {e}");
-                streams.push(StreamSamples {
-                    stream_id,
-                    start_offset_us: 0,
-                    samples: Vec::new(),
-                });
-            }
-            Err(e) => {
-                tracing::error!("UDP {direction} stream {idx} panicked or was cancelled: {e}");
-                streams.push(StreamSamples {
-                    stream_id,
-                    start_offset_us: 0,
-                    samples: Vec::new(),
-                });
-            }
-        }
-    }
-    (streams, agg)
-}
+/// How long to wait for each reply while starting or finishing a session,
+/// and how often to ask again.
+const CONTROL_TIMEOUT: Duration = Duration::from_millis(500);
+const CONTROL_ATTEMPTS: usize = 10;
 
-#[allow(clippy::too_many_arguments)]
-async fn run_download(
-    server_addr: &str,
+/// Parameters of one throughput run.
+#[derive(Clone)]
+struct Transfer {
+    server: SocketAddr,
     payload_size: usize,
     duration: Duration,
     warmup: Duration,
     target_rate_bps: u64,
-    parallel_streams: usize,
+    streams: usize,
     socket_buffer: usize,
-    show_progress: bool,
-) -> Result<ThroughputResult> {
-    let parallel_streams = parallel_streams.max(1);
-    tracing::info!(
-        "UDP download: {} payload, {} target rate, {} stream(s)",
-        format_bytes(payload_size).yellow(),
-        if target_rate_bps == 0 {
-            "saturate".to_string()
-        } else {
-            format!("{} bps", target_rate_bps)
-        }
-        .yellow(),
-        parallel_streams.to_string().yellow(),
-    );
-    let progress_bar = if show_progress {
-        create_progress_bar(ProgressBarType::Download, duration)
-    } else {
-        indicatif::ProgressBar::hidden()
-    };
+    local: LocalBind,
+}
 
-    // One shared clock and one shared stats collector so all streams land on
-    // the same time axis and the progress bar shows aggregate throughput.
-    let start_time = Instant::now();
-    let (stats_collector, tx) =
-        ThroughputStatsCollector::new(progress_bar.clone(), start_time, duration);
-
-    // Each stream is an independent socket (unique source port ⇒ a separate
-    // server session) paced at its share of the target rate.
-    let per_stream_rate = split_rate(target_rate_bps, parallel_streams);
-    let server = resolve_addr(server_addr).await?;
-
-    let mut tasks = Vec::with_capacity(parallel_streams);
-    for _ in 0..parallel_streams {
-        let tx = tx.clone();
-        tasks.push(tokio::spawn(async move {
-            let socket = UdpSocket::bind("0.0.0.0:0").await?;
-            tune_socket_buffers(&socket, socket_buffer);
-            // GRO: the kernel coalesces several arriving datagrams into one
-            // recv, slashing per-packet syscall overhead. The socket only ever
-            // *sends* small control packets here, so the don't-fragment bit
-            // quinn-udp sets is harmless.
-            let batch = BatchIo::new(&socket)?;
-            send_start(
-                &socket,
-                server,
-                Mode::Download,
-                per_stream_rate,
-                payload_size as u32,
-                duration,
-            )
-            .await?;
-
-            // Big enough to hold one GRO batch (up to 64 KiB) or a single
-            // oversized (fragmented) datagram, whichever is larger.
-            let mut buf = vec![0u8; (payload_size + DATA_HEADER_LEN).max(u16::MAX as usize)];
-            let mut samples: Vec<Sample> = Vec::new();
-            let mut rx_stats = ReceiveStats::default();
-            // A transient recv error (e.g. an ICMP port-unreachable surfaced on
-            // the socket) shouldn't abort the whole download; bail only after
-            // several in a row, which signals the socket is genuinely dead.
-            let mut consecutive_errors = 0u32;
-            const MAX_CONSECUTIVE_RECV_ERRORS: u32 = 8;
-
-            while start_time.elapsed() < duration {
-                let recv_start = Instant::now();
-                let t_start_us = offset_us(start_time, recv_start);
-                match timeout(
-                    Duration::from_millis(200),
-                    batch.recv_coalesced(&socket, &mut buf),
-                )
-                .await
-                {
-                    Ok(Ok((len, stride, _src))) => {
-                        consecutive_errors = 0;
-                        let recv_ts = now_us();
-                        let duration_us = recv_start.elapsed().as_micros() as u64;
-                        let is_warmup =
-                            sample_is_warmup(t_start_us.saturating_add(duration_us), warmup);
-                        // A GRO buffer may carry several datagrams back to back.
-                        for dgram in split_datagrams(&buf[..len], stride) {
-                            if let Some((
-                                BlasterPacket::Data { seq, send_ts_us },
-                                payload_len,
-                            )) = BlasterPacket::decode(dgram)
-                            {
-                                rx_stats.record(seq, payload_len as u64, send_ts_us, recv_ts);
-                                let s = Sample::success(
-                                    t_start_us,
-                                    duration_us,
-                                    payload_len as u64,
-                                    is_warmup,
-                                );
-                                samples.push(s.clone());
-                                let _ = tx.send(s);
-                            }
-                        }
-                    }
-                    Ok(Err(e)) => {
-                        let duration_us = recv_start.elapsed().as_micros() as u64;
-                        let is_warmup =
-                            sample_is_warmup(t_start_us.saturating_add(duration_us), warmup);
-                        let s = Sample::failure(
-                            t_start_us,
-                            duration_us,
-                            ConnectionError::Unknown(format!("UDP recv error: {e}")),
-                            0,
-                            is_warmup,
-                        );
-                        samples.push(s.clone());
-                        let _ = tx.send(s);
-                        consecutive_errors += 1;
-                        if consecutive_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
-                            tracing::warn!(
-                                "UDP download stream: {consecutive_errors} consecutive recv errors, stopping"
-                            );
-                            break;
-                        }
-                    }
-                    Err(_) => continue,
-                }
+impl Transfer {
+    /// Run every stream as its own socket (a separate server session), paced
+    /// at its share of the target rate, on one shared clock.
+    async fn run(&self, mode: Mode, show_progress: bool) -> Result<ThroughputResult> {
+        let (label, bar) = match mode {
+            Mode::Upload => ("upload", ProgressBarType::Upload),
+            _ => ("download", ProgressBarType::Download),
+        };
+        tracing::info!(
+            "UDP {label}: {} payload, {} target rate, {} stream(s)",
+            format_bytes(self.payload_size).yellow(),
+            match self.target_rate_bps {
+                0 => "saturate".to_string(),
+                bps => format!("{} Mbps", bps as f64 / 1e6),
             }
-
-            let _ = socket
-                .send_to(&BlasterPacket::Fin.encode_to_vec(None), server)
-                .await;
-
-            let stats = UdpRunStats {
-                observed_by: UdpStatsSide::Local,
-                received_packets: rx_stats.received,
-                bytes_received: rx_stats.bytes_received,
-                lost_packets: rx_stats.lost(),
-                out_of_order: rx_stats.out_of_order,
-                duplicates: rx_stats.duplicates,
-                jitter_us: rx_stats.jitter_us(),
-            };
-            Ok::<UdpStreamOutput, eyre::Report>((samples, Some(stats)))
-        }));
-    }
-
-    let results = futures::future::join_all(tasks).await;
-    drop(tx);
-    let _ = stats_collector
-        .finish(progress_bar, "Download complete".to_string())
-        .await;
-    let end_time = Instant::now();
-
-    let (streams, udp_stats) = collect_udp_streams(results, "download");
-    if let Some(s) = &udp_stats {
-        debug!(
-            "UDP download complete: {} packets, {} bytes, {} lost, jitter {} us ({} streams)",
-            s.received_packets,
-            s.bytes_received,
-            s.lost_packets,
-            s.jitter_us,
-            streams.len()
+            .yellow(),
+            self.streams.to_string().yellow(),
         );
-    }
-
-    Ok(ThroughputResult {
-        streams,
-        total_duration_us: measurement_duration_us(start_time, end_time, warmup),
-        timestamp: Utc::now(),
-        udp_stats,
-        udp_series: Vec::new(),
-        udp_series_window_us: 0,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_upload(
-    server_addr: &str,
-    payload_size: usize,
-    duration: Duration,
-    warmup: Duration,
-    target_rate_bps: u64,
-    parallel_streams: usize,
-    socket_buffer: usize,
-    show_progress: bool,
-) -> Result<ThroughputResult> {
-    let parallel_streams = parallel_streams.max(1);
-    tracing::info!(
-        "UDP upload: {} payload, {} target rate, {} stream(s)",
-        format_bytes(payload_size).yellow(),
-        if target_rate_bps == 0 {
-            "saturate".to_string()
+        let bar = if show_progress {
+            create_progress_bar(bar, self.duration)
         } else {
-            format!("{} bps", target_rate_bps)
-        }
-        .yellow(),
-        parallel_streams.to_string().yellow(),
-    );
-    let progress_bar = if show_progress {
-        create_progress_bar(ProgressBarType::Upload, duration)
-    } else {
-        indicatif::ProgressBar::hidden()
-    };
-
-    let start_time = Instant::now();
-    let (stats_collector, tx) =
-        ThroughputStatsCollector::new(progress_bar.clone(), start_time, duration);
-
-    // Each stream is its own socket (a separate server session), paced at its
-    // share of the target rate so the aggregate matches the request.
-    let per_stream_rate = split_rate(target_rate_bps, parallel_streams);
-    let server = resolve_addr(server_addr).await?;
-
-    let mut tasks = Vec::with_capacity(parallel_streams);
-    for _ in 0..parallel_streams {
-        let tx = tx.clone();
-        tasks.push(tokio::spawn(async move {
-            let socket = UdpSocket::bind("0.0.0.0:0").await?;
-            tune_socket_buffers(&socket, socket_buffer);
-            send_start(
-                &socket,
-                server,
-                Mode::Upload,
-                per_stream_rate,
-                payload_size as u32,
-                duration,
-            )
-            .await?;
-
-            let mut payload = vec![0u8; payload_size];
-            rand::rng().fill_bytes(&mut payload);
-
-            let inter_packet_delay = if per_stream_rate > 0 {
-                let bps = per_stream_rate as f64 / 8.0;
-                Some(Duration::from_secs_f64(
-                    (payload_size as f64) / bps.max(1.0),
-                ))
-            } else {
-                None
-            };
-
-            let mut samples: Vec<Sample> = Vec::new();
-
-            let seg_len = DATA_HEADER_LEN + payload_size;
-            if seg_len <= MAX_OFFLOAD_DATAGRAM {
-                // GSO path: frame several datagrams contiguously and hand the
-                // whole buffer to the kernel in one syscall. Only taken for
-                // MTU-sized datagrams, so the don't-fragment bit quinn-udp sets
-                // never bites. send_segmented awaits writability internally, so
-                // it provides natural backpressure at saturation.
-                let batch = BatchIo::new(&socket)?;
-                let segments = batch.segments_for(seg_len);
-                let mut writer = DataBatchWriter::new(&payload, segments);
-                let seg_size = writer.segment_size();
-                let batch_bytes = (segments * payload_size) as u64;
-                let mut seq: u64 = 1;
-                while start_time.elapsed() < duration {
-                    let send_instant = Instant::now();
-                    let t_start_us = offset_us(start_time, send_instant);
-                    let bytes = writer.frame_batch(seq, now_us());
-                    match batch.send_segmented(&socket, server, bytes, seg_size).await {
-                        Ok(()) => {
-                            let duration_us = send_instant.elapsed().as_micros() as u64;
-                            let is_warmup =
-                                sample_is_warmup(t_start_us.saturating_add(duration_us), warmup);
-                            // One sample per batch, carrying the batch's bytes.
-                            let s =
-                                Sample::success(t_start_us, duration_us, batch_bytes, is_warmup);
-                            samples.push(s.clone());
-                            let _ = tx.send(s);
-                            seq += segments as u64;
-                        }
-                        Err(e) => {
-                            // send_segmented only surfaces errors when the socket
-                            // itself is unusable (it retries WouldBlock and
-                            // swallows transient errnos); record and back off.
-                            let duration_us = send_instant.elapsed().as_micros() as u64;
-                            let is_warmup =
-                                sample_is_warmup(t_start_us.saturating_add(duration_us), warmup);
-                            let s = Sample::failure(
-                                t_start_us,
-                                duration_us,
-                                ConnectionError::TransferFailed(format!("UDP GSO send: {e}")),
-                                0,
-                                is_warmup,
-                            );
-                            samples.push(s.clone());
-                            let _ = tx.send(s);
-                            tokio::task::yield_now().await;
-                        }
+            indicatif::ProgressBar::hidden()
+        };
+        let start = Instant::now();
+        let (collector, tx) = ThroughputStatsCollector::new(bar.clone(), start, self.duration);
+        let tasks: Vec<_> = (0..self.streams)
+            .map(|_| {
+                let recorder = StreamRecorder::new(start, self.warmup, tx.clone());
+                let this = self.clone();
+                tokio::spawn(async move {
+                    match mode {
+                        Mode::Upload => this.upload_stream(start, recorder).await,
+                        _ => this.download_stream(start, recorder).await,
                     }
-                    if let Some(d) = inter_packet_delay {
-                        sleep(d.saturating_mul(segments as u32)).await;
-                    }
-                }
-            } else {
-                // Plain per-packet path for datagrams larger than the MTU: they
-                // require IP fragmentation, so this socket is left without the
-                // quinn-udp PMTU/don't-fragment setup.
-                let mut packet = DataPacketWriter::new(&payload);
-                let mut seq: u64 = 1;
-                while start_time.elapsed() < duration {
-                    let send_instant = Instant::now();
-                    let t_start_us = offset_us(start_time, send_instant);
-                    let bytes = packet.frame(seq, now_us());
-                    match socket.send_to(bytes, server).await {
-                        Ok(_) => {
-                            let duration_us = send_instant.elapsed().as_micros() as u64;
-                            let is_warmup =
-                                sample_is_warmup(t_start_us.saturating_add(duration_us), warmup);
-                            let s = Sample::success(
-                                t_start_us,
-                                duration_us,
-                                payload_size as u64,
-                                is_warmup,
-                            );
-                            samples.push(s.clone());
-                            let _ = tx.send(s);
-                            seq += 1;
-                        }
-                        Err(e) => {
-                            // UDP send failures are *expected* at saturation:
-                            // ENOBUFS (kernel send queue full) and EAGAIN/WouldBlock
-                            // both mean "back off, try again", not "test is over".
-                            // We record the failed attempt for accounting and yield
-                            // so the kernel can drain. Any other errno (host
-                            // unreachable, etc.) we record and keep going too.
-                            let kind = e.kind();
-                            let duration_us = send_instant.elapsed().as_micros() as u64;
-                            let is_warmup =
-                                sample_is_warmup(t_start_us.saturating_add(duration_us), warmup);
-                            let s = Sample::failure(
-                                t_start_us,
-                                duration_us,
-                                ConnectionError::TransferFailed(format!("UDP send error: {e}")),
-                                0,
-                                is_warmup,
-                            );
-                            samples.push(s.clone());
-                            let _ = tx.send(s);
-                            if matches!(
-                                kind,
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::OutOfMemory
-                            ) {
-                                tokio::task::yield_now().await;
-                            } else {
-                                sleep(Duration::from_millis(1)).await;
-                            }
-                            // Note: we deliberately do *not* increment `seq` here -
-                            // the packet was never put on the wire, so the receiver
-                            // shouldn't count it as a gap.
-                        }
-                    }
-
-                    if let Some(d) = inter_packet_delay {
-                        sleep(d).await;
-                    } else if seq.is_multiple_of(256) {
-                        tokio::task::yield_now().await;
-                    }
-                }
-            }
-
-            // FIN + REPORT collection for this stream's session.
-            let mut report: Option<BlasterPacket> = None;
-            for _ in 0..5 {
-                let _ = socket
-                    .send_to(&BlasterPacket::Fin.encode_to_vec(None), server)
-                    .await;
-                let mut buf = vec![0u8; 4096];
-                if let Ok(Ok((n, _))) =
-                    timeout(Duration::from_millis(200), socket.recv_from(&mut buf)).await
-                    && let Some((p, _)) = BlasterPacket::decode(&buf[..n])
-                    && matches!(p, BlasterPacket::Report { .. })
-                {
-                    report = Some(p);
-                    break;
-                }
-            }
-            let stats = if let Some(BlasterPacket::Report {
-                received,
-                bytes_received,
-                lost,
-                out_of_order,
-                jitter_us,
-                duplicates,
-            }) = report
-            {
-                debug!(
-                    "server REPORT: received={} bytes={} lost={} oos={} dups={} jitter={}us",
-                    received, bytes_received, lost, out_of_order, duplicates, jitter_us
-                );
-                Some(UdpRunStats {
-                    observed_by: UdpStatsSide::Remote,
-                    received_packets: received,
-                    bytes_received,
-                    lost_packets: lost,
-                    out_of_order,
-                    duplicates,
-                    jitter_us,
                 })
-            } else {
-                tracing::warn!(
-                    "UDP upload stream: no REPORT received from server; loss/jitter unreported"
-                );
-                None
-            };
-            Ok::<UdpStreamOutput, eyre::Report>((samples, stats))
-        }));
+            })
+            .collect();
+        drop(tx);
+        let joined = join_all(tasks).await;
+        let _ = collector.finish(bar, format!("UDP {label} complete")).await;
+
+        let mut stats = None;
+        let mut outputs = Vec::with_capacity(joined.len());
+        let mut last_error = None;
+        for (idx, joined) in joined.into_iter().enumerate() {
+            outputs.push(match joined {
+                Ok(Ok((output, s))) => {
+                    if let Some(s) = s {
+                        merge_udp_stats(&mut stats, s);
+                    }
+                    Ok(output)
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!("UDP {label} stream {idx} failed: {e}");
+                    last_error = Some(e);
+                    Ok(StreamOutput::default())
+                }
+                Err(e) => Err(e),
+            });
+        }
+        if let Some(e) = last_error
+            && stats.is_none()
+        {
+            return Err(e.wrap_err(format!("every UDP {label} stream failed")));
+        }
+        let mut result = collect_streams(label, outputs, self.warmup, self.duration);
+        result.udp_stats = stats;
+        Ok(result)
     }
 
-    let results = futures::future::join_all(tasks).await;
-    drop(tx);
-    let _ = stats_collector
-        .finish(progress_bar, "Upload complete".to_string())
-        .await;
-    let end_time = Instant::now();
+    /// Start a session on `socket`: prove our address with the server's
+    /// token, then wait for its go-ahead. Returns when the server's clock for
+    /// this session started, as seen from here. A download's first data
+    /// packet counts as the go-ahead, in case that one got lost.
+    async fn begin(&self, socket: &UdpSocket, mode: Mode) -> Result<Instant> {
+        let mut token = 0;
+        let mut buf = vec![0u8; u16::MAX as usize];
+        for _ in 0..CONTROL_ATTEMPTS {
+            let start = BlasterPacket::Start {
+                mode,
+                target_rate_bps: split_rate(self.target_rate_bps, self.streams),
+                payload_size: self.payload_size as u32,
+                duration_ms: self.duration.as_millis() as u64,
+                token,
+            };
+            let sent = Instant::now();
+            socket
+                .send_to(&start.encode_to_vec(None), self.server)
+                .await?;
+            while let Ok(Ok((n, _))) = timeout(CONTROL_TIMEOUT, socket.recv_from(&mut buf)).await {
+                match BlasterPacket::decode(&buf[..n]) {
+                    Some((BlasterPacket::Challenge { token: t }, _)) if t != token => {
+                        token = t;
+                        break;
+                    }
+                    Some((BlasterPacket::Started | BlasterPacket::Data { .. }, _)) => {
+                        return Ok(sent);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Err(eyre!(
+            "the server at {} did not start the test",
+            self.server
+        ))
+    }
 
-    let (streams, udp_stats) = collect_udp_streams(results, "upload");
+    async fn download_stream(
+        self,
+        start: Instant,
+        mut recorder: StreamRecorder,
+    ) -> Result<UdpStreamOutput> {
+        let socket = socket_for(self.server, &self.local)?;
+        tune_socket_buffers(&socket, self.socket_buffer);
+        // GRO: the kernel coalesces several arriving datagrams into one recv.
+        // The socket only ever *sends* small control packets here, so the
+        // don't-fragment bit quinn-udp sets is harmless.
+        let batch = BatchIo::new(&socket)?;
+        self.begin(&socket, Mode::Download).await?;
 
-    Ok(ThroughputResult {
-        streams,
-        total_duration_us: measurement_duration_us(start_time, end_time, warmup),
-        timestamp: Utc::now(),
-        udp_stats,
-        udp_series: Vec::new(),
-        udp_series_window_us: 0,
-    })
-}
+        let mut buf = vec![0u8; u16::MAX as usize];
+        let mut rx_stats = ReceiveStats::default();
+        // A transient recv error (e.g. an ICMP port-unreachable surfaced on
+        // the socket) shouldn't abort the whole download; bail only after
+        // several in a row, which signals the socket is genuinely dead.
+        let mut consecutive_errors = 0u32;
+        const MAX_CONSECUTIVE_RECV_ERRORS: u32 = 8;
+        let deadline = tokio::time::Instant::from_std(start + self.duration);
 
-// Bytes import is used implicitly through the protocol module but the
-// compiler still needs it for any future ad-hoc use; keep the import
-// from going unused. Tiny no-op.
-#[allow(dead_code)]
-fn _b() -> Bytes {
-    Bytes::new()
+        while start.elapsed() < self.duration {
+            let op_start = Instant::now();
+            match timeout_at(deadline, batch.recv_coalesced(&socket, &mut buf)).await {
+                Ok(Ok((len, stride, _src))) => {
+                    consecutive_errors = 0;
+                    let recv_ts = now_us();
+                    let mut bytes = 0;
+                    // A GRO buffer may carry several datagrams back to back.
+                    for dgram in split_datagrams(&buf[..len], stride) {
+                        if let Some((BlasterPacket::Data { seq, send_ts_us }, payload_len)) =
+                            BlasterPacket::decode(dgram)
+                        {
+                            rx_stats.record(seq, payload_len as u64, send_ts_us, recv_ts);
+                            bytes += payload_len as u64;
+                        }
+                    }
+                    recorder.transferred(op_start, bytes);
+                }
+                Ok(Err(e)) => {
+                    let e = ConnectionError::Unknown(format!("UDP recv error: {e}"));
+                    recorder.failed(op_start, e);
+                    consecutive_errors += 1;
+                    if consecutive_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
+                        tracing::warn!(
+                            "UDP download stream: {consecutive_errors} consecutive recv errors, stopping"
+                        );
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        // Stop the sender. Repeated in case one is lost; if all are, the
+        // sender still stops by itself when the duration is up.
+        for _ in 0..3 {
+            let fin = BlasterPacket::Fin.encode_to_vec(None);
+            let _ = socket.send_to(&fin, self.server).await;
+        }
+
+        let stats = UdpRunStats {
+            observed_by: UdpStatsSide::Local,
+            received_packets: rx_stats.received,
+            bytes_received: rx_stats.bytes_received,
+            lost_packets: rx_stats.lost(),
+            out_of_order: rx_stats.out_of_order,
+            duplicates: rx_stats.duplicates,
+            jitter_us: rx_stats.jitter_us(),
+        };
+        Ok((recorder.finish(), Some(stats)))
+    }
+
+    async fn upload_stream(
+        self,
+        start: Instant,
+        mut recorder: StreamRecorder,
+    ) -> Result<UdpStreamOutput> {
+        let socket = socket_for(self.server, &self.local)?;
+        tune_socket_buffers(&socket, self.socket_buffer);
+        let began = self.begin(&socket, Mode::Upload).await?;
+
+        let payload = random_payload(self.payload_size);
+        let mut pacer = Pacer::new(split_rate(self.target_rate_bps, self.streams));
+        let datagram = DATA_HEADER_LEN + self.payload_size;
+        // GSO hands the kernel several datagrams per syscall, but sets
+        // don't-fragment, so larger datagrams go out one by one instead.
+        let batch = if datagram <= max_unfragmented(self.server) {
+            Some(BatchIo::new(&socket)?)
+        } else {
+            None
+        };
+        let segments = batch.as_ref().map_or(1, |b| {
+            pacer.burst(self.payload_size, b.segments_for(datagram))
+        });
+        let mut writer = DataBatchWriter::new(&payload, segments);
+        let burst_bytes = (segments * self.payload_size) as u64;
+
+        let mut sent: u64 = 0;
+        while start.elapsed() < self.duration {
+            let op_start = Instant::now();
+            let bytes = writer.frame_batch(sent + 1, now_us());
+            let outcome = match &batch {
+                Some(batch) => {
+                    batch
+                        .send_segmented(&socket, self.server, bytes, datagram)
+                        .await
+                }
+                None => socket.send_to(bytes, self.server).await.map(drop),
+            };
+            match outcome {
+                Ok(()) => {
+                    recorder.transferred(op_start, burst_bytes);
+                    sent += segments as u64;
+                    pacer.sent(burst_bytes).await;
+                }
+                Err(e) => {
+                    // Usually a full send queue (ENOBUFS): record it, back
+                    // off, carry on. `sent` stays put because nothing left,
+                    // so the receiver sees no gap.
+                    let e = ConnectionError::TransferFailed(format!("UDP send: {e}"));
+                    recorder.failed(op_start, e);
+                    sleep(Duration::from_millis(1)).await;
+                }
+            }
+        }
+
+        let Some(report) = self.finish_session(&socket).await else {
+            return Ok((recorder.finish_upload(None), None));
+        };
+        let (stats, arrivals) = report;
+        // The server can't see packets lost after the last one it received.
+        let unique = stats.received_packets.saturating_sub(stats.duplicates);
+        let stats = UdpRunStats {
+            lost_packets: sent.saturating_sub(unique),
+            ..stats
+        };
+        let output = recorder.finish_upload(Some(vec![(began, arrivals)]));
+        Ok((output, Some(stats)))
+    }
+
+    /// End an upload session and collect the server's REPORT.
+    async fn finish_session(&self, socket: &UdpSocket) -> Option<(UdpRunStats, ArrivalSeries)> {
+        let mut buf = vec![0u8; 4096];
+        for _ in 0..CONTROL_ATTEMPTS {
+            let fin = BlasterPacket::Fin.encode_to_vec(None);
+            let _ = socket.send_to(&fin, self.server).await;
+            while let Ok(Ok((n, _))) = timeout(CONTROL_TIMEOUT, socket.recv_from(&mut buf)).await {
+                if let Some((
+                    BlasterPacket::Report {
+                        received,
+                        bytes_received,
+                        lost,
+                        out_of_order,
+                        jitter_us,
+                        duplicates,
+                        arrivals,
+                    },
+                    _,
+                )) = BlasterPacket::decode(&buf[..n])
+                {
+                    let stats = UdpRunStats {
+                        observed_by: UdpStatsSide::Remote,
+                        received_packets: received,
+                        bytes_received,
+                        lost_packets: lost,
+                        out_of_order,
+                        duplicates,
+                        jitter_us,
+                    };
+                    return Some((stats, arrivals));
+                }
+            }
+        }
+        None
+    }
 }
