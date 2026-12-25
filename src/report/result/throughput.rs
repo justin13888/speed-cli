@@ -65,6 +65,27 @@ impl StreamSamples {
     }
 }
 
+/// Which end of the transfer counted the bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MeasuredBy {
+    /// Counted where they arrived: what the path really delivered.
+    #[default]
+    Receiver,
+    /// Counted where they were sent, because the receiver's report never
+    /// came back. Includes data that was only buffered.
+    Sender,
+}
+
+impl fmt::Display for MeasuredBy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            MeasuredBy::Receiver => "receiver",
+            MeasuredBy::Sender => "sender (no delivery report; may read high)",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThroughputResult {
     /// Per-stream sample data. The single source of truth for per-sample
@@ -80,6 +101,10 @@ pub struct ThroughputResult {
     /// average.
     pub total_duration_us: u64,
     pub timestamp: DateTime<Utc>,
+
+    /// Which end counted the bytes.
+    #[serde(default)]
+    pub measured_by: MeasuredBy,
 
     /// HTTP-only: requests that completed inside the window. `None` for
     /// protocols without a request concept.
@@ -172,6 +197,7 @@ impl ThroughputResult {
             // library caller from dividing by zero.
             total_duration_us: (duration.saturating_sub(warmup).as_micros() as u64).max(1),
             timestamp: Utc::now(),
+            measured_by: MeasuredBy::default(),
             completed_requests: None,
             udp_stats: None,
             udp_series: Vec::new(),
@@ -220,6 +246,16 @@ impl fmt::Display for ThroughputResult {
                 DECIMAL.base_unit(BaseUnit::Bit).suffix("/s"),
             )
             .magenta()
+        )?;
+
+        writeln!(
+            f,
+            "  {}: {}",
+            "Measured By".bright_green().bold(),
+            match self.measured_by {
+                MeasuredBy::Receiver => self.measured_by.to_string().normal(),
+                MeasuredBy::Sender => self.measured_by.to_string().yellow(),
+            }
         )?;
 
         // Per-window throughput percentiles. These describe the spread of

@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::CongestionAlgorithm;
 use crate::constants::DEFAULT_CHUNK_SIZE;
+use crate::performance::engine::ArrivalSeries;
 use crate::performance::http::payload;
 use crate::performance::http::server::{SERVER_ID_HEADER, server_identity_header_value};
 use crate::performance::quic::quic_transport_config;
@@ -145,14 +146,15 @@ async fn handle_request(
             }
         }
         (&Method::POST, "/upload") => {
-            let mut total: u64 = 0;
+            let started = std::time::Instant::now();
+            let mut series = ArrivalSeries::default();
             while let Some(buf) = stream
                 .recv_data()
                 .await
                 .map_err(|e| eyre!("recv data: {e}"))?
             {
-                total += buf.remaining() as u64;
-                if total > cfg.max_upload_size as u64 {
+                series.record(started.elapsed(), buf.remaining() as u64);
+                if series.total_bytes() > cfg.max_upload_size as u64 {
                     break;
                 }
             }
@@ -164,7 +166,7 @@ async fn handle_request(
                 .await
                 .map_err(|e| eyre!("send response: {e}"))?;
             stream
-                .send_data(Bytes::from(total.to_string()))
+                .send_data(Bytes::from(serde_json::to_vec(&series)?))
                 .await
                 .map_err(|e| eyre!("send data: {e}"))?;
         }

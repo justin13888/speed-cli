@@ -4,7 +4,7 @@
 /// (binary semver) and `REPORT_SCHEMA_VERSION` (report serialization).
 /// The client requires an exact match against the server's value and
 /// aborts before running any test otherwise.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Default port for the control / handshake endpoint — the one port a
 /// user normally picks. Every other listener binds an OS-assigned

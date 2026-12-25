@@ -708,6 +708,10 @@ impl ToHtml for ThroughputResult {
                         <span style="color: #6f42c1;">{}</span>
                     </div>
                     <div style="display: flex; justify-content: space-between;">
+                        <strong>Measured By:</strong> 
+                        <span style="color: #6c757d;">{}</span>
+                    </div>
+                    <div style="display: flex; justify-content: space-between;">
                         <strong>Measurements:</strong> 
                         <span style="color: #6c757d;">{}</span>
                     </div>
@@ -721,6 +725,7 @@ impl ToHtml for ThroughputResult {
             self.total_duration().as_secs_f64(),
             // avg_throughput() is bytes/sec; format_throughput expects bits/sec.
             format_throughput(self.avg_throughput() * 8.0),
+            self.measured_by,
             self.sample_count(),
             self.timestamp.format("%Y-%m-%d %H:%M:%S UTC")
         )
@@ -744,6 +749,10 @@ impl ToHtml for ThroughputResult {
                         <span style="color: #6f42c1;">{}</span>
                     </div>
                     <div style="display: flex; justify-content: space-between;">
+                        <strong>Measured By:</strong> 
+                        <span style="color: #6c757d;">{}</span>
+                    </div>
+                    <div style="display: flex; justify-content: space-between;">
                         <strong>Measurements:</strong> 
                         <span style="color: #6c757d;">{}</span>
                     </div>
@@ -757,6 +766,7 @@ impl ToHtml for ThroughputResult {
             self.total_duration().as_secs_f64(),
             // avg_throughput() is bytes/sec; format_throughput expects bits/sec.
             format_throughput(self.avg_throughput() * 8.0),
+            self.measured_by,
             self.sample_count(),
             self.timestamp.format("%Y-%m-%d %H:%M:%S UTC")
         )

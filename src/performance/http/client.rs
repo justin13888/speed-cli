@@ -3,7 +3,6 @@ use colored::Colorize as _;
 use eyre::{Context, Result};
 use futures::stream::StreamExt;
 
-use rand::{prelude::*, rng};
 use reqwest::{Client, ClientBuilder};
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use std::{
@@ -17,14 +16,14 @@ use crate::{
     CongestionAlgorithm, TestType,
     constants::{HTTP2_CONNECTION_WINDOW, HTTP2_MAX_FRAME_SIZE, HTTP2_STREAM_WINDOW},
     performance::engine::{
-        LatencyStatsCollector, ProgressBarType, StreamRecorder, ThroughputStatsCollector,
-        create_progress_bar, offset_us,
+        ArrivalSeries, LatencyStatsCollector, ProgressBarType, StreamOutput, StreamRecorder,
+        ThroughputStatsCollector, collect_streams, create_progress_bar, offset_us, random_payload,
     },
     performance::http::HttpVersion,
     performance::http::server::decode_base64_urlsafe,
     report::{
         ConnectionError, ConnectionTimings, HttpTestConfig, LatencyMeasurement, LatencyResult,
-        NetworkTestResult, PeerIdentity, Sample, StreamSamples, TestReport, ThroughputResult,
+        NetworkTestResult, PeerIdentity, TestReport, ThroughputResult,
     },
     utils::format::format_bytes,
 };
@@ -312,10 +311,6 @@ struct Transfer {
     version: HttpVersion,
 }
 
-/// One task's samples plus how many requests it completed inside the
-/// measurement window.
-type HttpStreamOutput = (Vec<Sample>, u64);
-
 impl Transfer {
     fn new(client: &Client, config: &HttpTestConfig) -> Self {
         Self {
@@ -339,9 +334,7 @@ impl Transfer {
     async fn upload(&self, payload_size: usize) -> Result<ThroughputResult> {
         // One immutable random chunk, shared by every request of every task:
         // cloning `Bytes` only bumps a refcount.
-        let mut data = vec![0u8; self.chunk_size.clamp(1, payload_size.max(1))];
-        rng().fill_bytes(&mut data);
-        let chunk = bytes::Bytes::from(data);
+        let chunk = random_payload(self.chunk_size.min(payload_size));
         self.run(ProgressBarType::Upload, payload_size, |t, start, rec| {
             t.upload_stream(payload_size, chunk.clone(), start, rec)
         })
@@ -357,7 +350,7 @@ impl Transfer {
     ) -> Result<ThroughputResult>
     where
         F: Fn(Self, Instant, StreamRecorder) -> Fut,
-        Fut: Future<Output = HttpStreamOutput> + Send + 'static,
+        Fut: Future<Output = StreamOutput> + Send + 'static,
     {
         let label = match direction {
             ProgressBarType::Upload => "upload",
@@ -381,29 +374,12 @@ impl Transfer {
             .collect();
         drop(tx);
 
-        let mut streams = Vec::with_capacity(tasks.len());
-        let mut requests = 0;
-        for (idx, joined) in futures::future::join_all(tasks)
-            .await
-            .into_iter()
-            .enumerate()
-        {
-            let (samples, completed) = joined.unwrap_or_else(|e| {
-                tracing::error!("HTTP {label} task {idx} panicked or was cancelled: {e}");
-                Default::default()
-            });
-            requests += completed;
-            streams.push(StreamSamples {
-                stream_id: idx as u32,
-                start_offset_us: samples.first().map(|s| s.t_start_us).unwrap_or(0),
-                samples,
-            });
-        }
+        let joined = futures::future::join_all(tasks).await;
         let _ = collector
             .finish(progress_bar, format!("HTTP {label} complete"))
             .await;
-
-        let mut result = ThroughputResult::new(streams, self.warmup, self.duration);
+        let requests = joined.iter().flatten().map(|o| o.requests).sum();
+        let mut result = collect_streams(label, joined, self.warmup, self.duration);
         result.completed_requests = Some(requests);
         Ok(result)
     }
@@ -420,7 +396,7 @@ impl Transfer {
         payload_size: usize,
         start: Instant,
         mut recorder: StreamRecorder,
-    ) -> HttpStreamOutput {
+    ) -> StreamOutput {
         let deadline = tokio::time::Instant::from_std(start + self.duration);
         let url = format!(
             "{}/download?size={payload_size}&chunk_size={}",
@@ -429,7 +405,7 @@ impl Transfer {
         let mut completed = 0;
         let mut failures = 0;
         while start.elapsed() < self.duration && failures < MAX_FAILURES {
-            let request = self.download_once(&url, &mut recorder);
+            let request = self.download_once(&url, deadline, &mut recorder);
             let request_start = Instant::now();
             match tokio::time::timeout_at(deadline, request).await {
                 Ok(Ok(())) => completed += u64::from(self.in_window(start)),
@@ -441,12 +417,16 @@ impl Transfer {
                 Err(_) => break,
             }
         }
-        (recorder.finish(), completed)
+        StreamOutput {
+            requests: completed,
+            ..recorder.finish()
+        }
     }
 
     async fn download_once(
         &self,
         url: &str,
+        deadline: tokio::time::Instant,
         recorder: &mut StreamRecorder,
     ) -> std::result::Result<(), ConnectionError> {
         let mut op_start = Instant::now();
@@ -459,20 +439,23 @@ impl Transfer {
         while let Some(chunk) = stall_guard(async { body.next().await.transpose() }).await? {
             recorder.transferred(op_start, chunk.len() as u64);
             op_start = Instant::now();
+            // The caller's timeout can't fire while data is always ready.
+            if tokio::time::Instant::now() >= deadline {
+                std::future::pending::<()>().await;
+            }
         }
         Ok(())
     }
 
-    /// Back-to-back POSTs. Bytes count only once the server has confirmed
-    /// how many it received, so nothing sitting in a local buffer is ever
-    /// reported as delivered.
+    /// Back-to-back POSTs. The server answers each with a timeline of when
+    /// its bytes arrived, and only that is reported.
     async fn upload_stream(
         self,
         payload_size: usize,
         chunk: bytes::Bytes,
         start: Instant,
         mut recorder: StreamRecorder,
-    ) -> HttpStreamOutput {
+    ) -> StreamOutput {
         let deadline = start + self.duration;
         let url = format!("{}/upload", self.server_url);
         let mut completed = 0;
@@ -491,8 +474,8 @@ impl Transfer {
                     ))
                 });
             match outcome {
-                Ok(bytes) => {
-                    recorder.transferred(request_start, bytes);
+                Ok(series) => {
+                    recorder.arrived(request_start, &series);
                     completed += u64::from(self.in_window(start));
                 }
                 Err(e) => {
@@ -502,7 +485,10 @@ impl Transfer {
                 }
             }
         }
-        (recorder.finish(), completed)
+        StreamOutput {
+            requests: completed,
+            ..recorder.finish()
+        }
     }
 }
 
@@ -534,14 +520,14 @@ async fn stall_guard<T>(
 }
 
 /// Upload up to `payload_size` bytes as a single streamed POST, ending the
-/// body early at `deadline`. Returns the byte count the server confirmed.
+/// body early at `deadline`. Returns when the server says it arrived.
 async fn upload_once(
     transfer: &Transfer,
     url: &str,
     payload_size: usize,
     chunk: bytes::Bytes,
     deadline: Instant,
-) -> std::result::Result<u64, ConnectionError> {
+) -> std::result::Result<ArrivalSeries, ConnectionError> {
     // No Content-Length: the body may stop short of `payload_size`.
     let body = futures::stream::unfold(payload_size, move |remaining| {
         let next = (remaining > 0 && Instant::now() < deadline).then(|| {
@@ -558,8 +544,7 @@ async fn upload_once(
         .await
         .and_then(|r| r.error_for_status())
         .map_err(transfer_error)?;
-    let confirmed = response.text().await.map_err(transfer_error)?;
-    confirmed.trim().parse().map_err(|_| {
-        ConnectionError::TransferFailed(format!("unexpected upload response: {confirmed:?}"))
-    })
+    let reply = response.bytes().await.map_err(transfer_error)?;
+    serde_json::from_slice(&reply)
+        .map_err(|e| ConnectionError::TransferFailed(format!("unexpected upload response: {e}")))
 }

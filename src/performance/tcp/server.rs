@@ -14,6 +14,8 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, instrument, warn};
 
+use crate::performance::engine::SessionStore;
+use crate::performance::handshake::{read_session, server_report_io};
 use crate::utils::format::{format_bytes, format_throughput};
 
 /// A peer-initiated close — the normal way a throughput stream ends — rather
@@ -58,7 +60,7 @@ impl Default for TcpServerConfig {
             buffer_size: 131072, // 128KB buffer for better high-speed performance
             report_interval: Duration::from_secs(5),
             max_bytes_per_connection: Some(1_000_000_000_000), // 1TB limit for high-speed tests
-            max_connections_per_ip: Some(32),
+            max_connections_per_ip: Some(256),
         }
     }
 }
@@ -130,6 +132,7 @@ pub struct TcpServer {
     shutdown_tx: broadcast::Sender<()>,
     metrics: Arc<TcpServerMetrics>,
     per_ip: PerIpMap,
+    sessions: SessionStore,
 }
 
 impl TcpServer {
@@ -142,6 +145,7 @@ impl TcpServer {
             shutdown_tx,
             metrics: TcpServerMetrics::new(),
             per_ip: Arc::new(Mutex::new(HashMap::new())),
+            sessions: SessionStore::default(),
         }
     }
 
@@ -265,6 +269,7 @@ impl TcpServer {
                                         shutdown_rx: self.get_shutdown_receiver(),
                                         metrics: self.metrics.clone(),
                                         ip_guard,
+                                        sessions: self.sessions.clone(),
                                     },
                                 );
 
@@ -408,6 +413,7 @@ struct TcpHandlerContext {
     pub shutdown_rx: broadcast::Receiver<()>,
     pub metrics: Arc<TcpServerMetrics>,
     pub ip_guard: PerIpGuard,
+    pub sessions: SessionStore,
 }
 
 /// Production-grade TCP connection handler with comprehensive monitoring and safety features
@@ -422,6 +428,7 @@ struct ProductionTcpHandler {
     shutdown_rx: broadcast::Receiver<()>,
     stats: ConnectionStats,
     metrics: Arc<TcpServerMetrics>,
+    sessions: SessionStore,
 }
 
 #[derive(Debug)]
@@ -493,6 +500,7 @@ impl ProductionTcpHandler {
             shutdown_rx: context.shutdown_rx,
             stats: ConnectionStats::new(),
             metrics: context.metrics,
+            sessions: context.sessions,
         }
     }
 
@@ -608,6 +616,14 @@ impl ProductionTcpHandler {
                 );
                 res
             }
+            b'R' => {
+                let (mut read_half, mut write_half) = self.socket.split();
+                let report = server_report_io(&mut read_half, &mut write_half, &self.sessions);
+                match timeout(Duration::from_secs(5), report).await {
+                    Ok(res) => res,
+                    Err(_) => Err(eyre::eyre!("report request timed out")),
+                }
+            }
             b'H' => {
                 let res = crate::performance::tcp::handshake::server_hello(
                     &mut self.socket,
@@ -654,6 +670,8 @@ impl ProductionTcpHandler {
         shutdown_rx: &mut broadcast::Receiver<()>,
     ) -> Result<()> {
         info!("Handling upload request");
+        let session = read_session(&mut self.socket).await?;
+        let arrivals = self.sessions.begin(session);
 
         loop {
             tokio::select! {
@@ -666,6 +684,7 @@ impl ProductionTcpHandler {
                             break Ok(());
                         }
                         Ok(Ok(n)) => {
+                            arrivals.record(n as u64);
                             self.stats.add_bytes(n as u64);
 
                             // Update server metrics
@@ -821,6 +840,8 @@ impl ProductionTcpHandler {
         use tokio::io::AsyncWriteExt;
 
         info!("Handling full-duplex request");
+        let session = read_session(&mut self.socket).await?;
+        let arrivals = self.sessions.begin(session);
 
         let (mut read_half, mut write_half) = self.socket.split();
         let mut read_buf = vec![0u8; self.config.buffer_size];
@@ -840,6 +861,7 @@ impl ProductionTcpHandler {
                             break Ok(());
                         }
                         Ok(Ok(n)) => {
+                            arrivals.record(n as u64);
                             self.stats.add_bytes(n as u64);
                             self.metrics.total_bytes_received.fetch_add(n as u64, Ordering::Relaxed);
                         }

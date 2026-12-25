@@ -104,6 +104,8 @@ pub fn decode_base64_urlsafe(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+use crate::performance::engine::ArrivalSeries;
+
 use crate::constants::{
     DEFAULT_CHUNK_SIZE, HTTP2_CONNECTION_WINDOW, HTTP2_MAX_FRAME_SIZE, HTTP2_MAX_SEND_BUF,
     HTTP2_STREAM_WINDOW,
@@ -344,20 +346,15 @@ async fn download_handler(Query(query): Query<DownloadQuery>) -> impl IntoRespon
     }
 }
 
+/// Drain the body and answer with when it arrived.
 async fn upload_handler(body: Body) -> impl IntoResponse {
+    let started = std::time::Instant::now();
+    let mut series = ArrivalSeries::default();
     let mut body_reader = body.into_data_stream();
-    let mut total_bytes = 0;
-    while let Some(chunk) = body_reader.next().await {
-        match chunk {
-            Ok(data) => {
-                total_bytes += data.len();
-                // Immediately drop data to minimize memory pressure
-                drop(data); // Explicit but just in case
-            }
-            Err(_) => break,
-        }
+    while let Some(Ok(data)) = body_reader.next().await {
+        series.record(started.elapsed(), data.len() as u64);
     }
-    (StatusCode::OK, format!("{total_bytes}"))
+    axum::Json(series)
 }
 
 async fn latency_handler() -> impl IntoResponse {
