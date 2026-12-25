@@ -1,3 +1,7 @@
+# Floats on the latest stable release: CI and contributors pick up each new
+# Rust without a bump. Rust 1.x is forward-compatible, so anything a new
+# release breaks (usually a new lint) is fixed in-repo when it lands.
+# `rust-version` in Cargo.toml is the published floor and is not tied to this.
 [toolchain]
-channel = "1.96.0"
+channel = "stable"
 components = ["rustfmt", "clippy"]

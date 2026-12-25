@@ -20,9 +20,9 @@ jobs:
       - uses: actions/checkout@v4
       # Installs the tools pinned in mise.toml (nextest, machete, typos, ...).
       # Rust itself comes from rust-toolchain.toml via the runner's rustup.
-      - uses: jdx/mise-action@v2
+      - uses: jdx/mise-action@v5
       # `mise run check` fans fmt-check/clippy/machete out in parallel. On a cold
-      # runner each cargo proxy lazily reconciles the pinned toolchain *and the
+      # runner each cargo proxy lazily reconciles the file's toolchain *and the
       # components rust-toolchain.toml declares* (clippy, rustfmt) at the same
       # time, racing on rustup's shared download dir and corrupting each other's
       # downloads ("could not rename ... No such file or directory"). A bare
@@ -43,7 +43,7 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
-      - uses: jdx/mise-action@v2
+      - uses: jdx/mise-action@v5
       # aws-lc-rs (the rustls/quinn crypto provider) builds aws-lc-sys via
       # CMake, which needs a discoverable MSVC toolchain to choose a generator
       # plus NASM to assemble. Neither is set up by default on the runner.
