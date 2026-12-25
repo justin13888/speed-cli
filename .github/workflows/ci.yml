@@ -57,3 +57,24 @@ jobs:
         run: mise run test
         env:
           RUST_BACKTRACE: "1"
+
+  # The tests above prove the tool runs; this proves its numbers are right, on
+  # links whose capacity is set by construction. See docs/VALIDATION.md.
+  accuracy:
+    name: Measurement accuracy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install netem and iperf3
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy iperf3 iproute2 "linux-modules-extra-$(uname -r)"
+          sudo modprobe sch_netem
+      - name: Build
+        run: cargo build --release
+        env:
+          # Release codegen without the slow whole-program step.
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      - name: Measure known links
+        run: sudo ./scripts/validate-shaped.sh --jobs 4 --show-output
