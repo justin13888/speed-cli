@@ -15,7 +15,9 @@ use crate::CongestionAlgorithm;
 use crate::performance::engine::{Arrivals, SessionStore};
 use crate::performance::handshake::{read_session, server_hello_io, server_report_io};
 use crate::performance::http::payload::chunk_of;
-use crate::performance::quic::{QUIC_RAW_ALPN, quic_endpoint, quic_transport_config};
+use crate::performance::quic::{
+    QUIC_RAW_ALPN, close_endpoint, quic_endpoint, quic_transport_config,
+};
 use crate::utils::allow::AllowList;
 use crate::utils::tls::TlsMaterial;
 
@@ -87,8 +89,7 @@ pub async fn run_quic_server(
         }
     }
 
-    endpoint.close(0u32.into(), b"shutdown");
-    endpoint.wait_idle().await;
+    close_endpoint(&endpoint, b"shutdown").await;
     Ok(())
 }
 

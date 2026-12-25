@@ -29,7 +29,9 @@ use crate::performance::engine::{
 use crate::performance::handshake::{
     REPORT_TIMEOUT, client_hello_io, client_report_io, upload_command,
 };
-use crate::performance::quic::{QUIC_RAW_ALPN, quic_endpoint, quic_transport_config};
+use crate::performance::quic::{
+    QUIC_RAW_ALPN, close_endpoint, quic_endpoint, quic_transport_config,
+};
 use crate::report::{
     ConnectionError, ConnectionTimings, LatencyMeasurement, LatencyResult, NetworkTestResult,
     PeerIdentity, QuicTestConfig, TestReport, ThroughputResult,
@@ -210,8 +212,7 @@ pub async fn run_quic_client(config: QuicTestConfig) -> Result<TestReport> {
         }
     }
 
-    conn.close(0u32.into(), b"done");
-    endpoint.wait_idle().await;
+    close_endpoint(&endpoint, b"done").await;
 
     let mut report: TestReport = (start_time, config, result).into();
     report.peers.client.remote_addr = Some(remote_addr);

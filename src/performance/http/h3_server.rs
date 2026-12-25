@@ -19,7 +19,7 @@ use crate::constants::DEFAULT_CHUNK_SIZE;
 use crate::performance::engine::ArrivalSeries;
 use crate::performance::http::payload;
 use crate::performance::http::server::{SERVER_ID_HEADER, server_identity_header_value};
-use crate::performance::quic::{quic_endpoint, quic_transport_config};
+use crate::performance::quic::{close_endpoint, quic_endpoint, quic_transport_config};
 use crate::utils::allow::AllowList;
 use crate::utils::tls::TlsMaterial;
 
@@ -88,8 +88,7 @@ pub async fn run_h3_server(
         }
     }
 
-    endpoint.close(0u32.into(), b"shutdown");
-    endpoint.wait_idle().await;
+    close_endpoint(&endpoint, b"shutdown").await;
     Ok(())
 }
 

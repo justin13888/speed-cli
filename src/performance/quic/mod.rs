@@ -27,8 +27,7 @@ pub const QUIC_RAW_ALPN: &[u8] = b"speedcli-quic-raw";
 /// Build the quinn transport config for the requested congestion
 /// controller. CUBIC is quinn's default; it is set explicitly anyway so
 /// the two arms stay symmetric and the choice is visible in one place.
-/// Shared by the raw-QUIC client/server and the HTTP/3 server (the
-/// HTTP/3 *client* is reqwest, which has its own BBR toggle).
+/// Shared by the raw-QUIC and HTTP/3 clients and servers.
 pub fn quic_transport_config(congestion: CongestionAlgorithm) -> Arc<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     match congestion {
@@ -56,3 +55,15 @@ pub fn quic_endpoint(
     quinn::Endpoint::new(quinn::EndpointConfig::default(), server, socket, runtime)
         .map_err(|e| eyre::eyre!("QUIC endpoint: {e}"))
 }
+
+/// Close every connection and give the peers a moment to hear about it.
+///
+/// QUIC lingers for three probe timeouts after a close. Those grow with the
+/// round trip, which a throughput test inflates by filling queues, so an
+/// unbounded wait can take many seconds. The close itself goes out at once.
+pub async fn close_endpoint(endpoint: &quinn::Endpoint, reason: &[u8]) {
+    endpoint.close(0u32.into(), reason);
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, endpoint.wait_idle()).await;
+}
+
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
