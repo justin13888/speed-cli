@@ -75,19 +75,16 @@ secret**. Configure it once:
 
    Every subsequent release then publishes with no stored token.
 
-**Let Actions open the release PR.** release-plz opens the PR with the default
-`GITHUB_TOKEN`, so enable **Settings → Actions → General → Workflow permissions →
-"Allow GitHub Actions to create and approve pull requests."** (You do *not* need
-to switch the default token to read/write — each job requests the scopes it needs
-via an explicit `permissions:` block.)
+**The app that opens the release PR.** release-plz opens the PR as a GitHub App
+installed on this repository only, with **Contents** and **Pull requests** write.
+The workflow reads its client ID from the `RELEASE_APP_CLIENT_ID` variable and its
+key from the `RELEASE_APP_PRIVATE_KEY` secret; without them no release PR is opened.
 
-> A PR opened by `GITHUB_TOKEN` does not itself start a `pull_request` CI run
-> (GitHub blocks token-triggered cascades). The release PR is a mechanical
-> version/changelog bump off code that already passed CI on `master`, so it's
-> safe to merge as-is; push an empty commit to it if you want a CI run. For the
-> same reason the on-release binary/Homebrew build is invoked *inside* the
-> release workflow run (see `release-plz.yml`) rather than via `release:
-> published`, so it fires without a PAT or App token.
+> The app is there because GitHub starts no workflow for a PR opened with
+> `GITHUB_TOKEN`; as the app's PR, the release PR gets CI like any other. The release
+> itself still uses `GITHUB_TOKEN`, so the on-release binary/Homebrew build is
+> invoked *inside* the release workflow run (see `release-plz.yml`) rather than via
+> `release: published`.
 
 ### Homebrew tap
 
