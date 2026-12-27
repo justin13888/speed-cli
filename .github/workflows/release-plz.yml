@@ -6,19 +6,25 @@ on:
 
 jobs:
   # Opens/updates a "release" PR that bumps the version and updates CHANGELOG.md.
-  # Uses the default GITHUB_TOKEN, so opening the PR requires the repo setting
-  # Settings → Actions → General → "Allow GitHub Actions to create and approve
-  # pull requests" to be enabled (one-time; see CONTRIBUTING.md).
+  # A GitHub App opens it, because a PR opened with GITHUB_TOKEN would not start
+  # CI (see CONTRIBUTING.md).
   release-pr:
     name: Release PR
+    if: vars.RELEASE_APP_CLIENT_ID != ''
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
     concurrency:
       group: release-plz-${{ github.ref }}
       cancel-in-progress: false
     steps:
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -29,7 +35,7 @@ jobs:
           # Choosing the next version means building the published one, and 1.0.0
           # needs this for reqwest's HTTP/3. Remove once 2.0.0 is on crates.io.
           RUSTFLAGS: --cfg reqwest_unstable
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
 
   # When the release PR is merged, publishes the crate to crates.io via Trusted
   # Publishing, tags the commit, and creates the GitHub Release. `id-token: write`
